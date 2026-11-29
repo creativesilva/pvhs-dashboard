@@ -21,14 +21,17 @@ Backend: $HEADSHOT_BACKEND, else https://command.creativesilva.com.
 Needs Pillow (pip install Pillow).
 """
 import os, sys, io, re, zipfile, json, urllib.request, urllib.error
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageFilter
 
 BACKEND = os.environ.get('HEADSHOT_BACKEND', 'https://command.creativesilva.com').rstrip('/')
-CROP_FRAC = 0.10      # top-anchored square crop: headshots have the face up top, so bias upward
-OUT_PX    = 200       # thumbnail side; the tile renders it in a 50px circle
-JPEG_Q    = 88
-_SID_RE   = re.compile(r'^(?:[0-9]{3,12}|silva)$')
-_REPO     = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CROP_FRAC   = 0.10    # fallback top-anchored square crop, used only when no face is detected
+FACE_MARGIN = 0.40    # expand the detected face box this much on each side (smaller = tighter on the face)
+FACE_UPBIAS = 0.12    # shift the crop up by this fraction of the face height, so the hairline stays in
+OUT_PX      = 320     # output side; the tile shows it in a 50px circle, the tap-to-enlarge view fills the popup
+JPEG_Q      = 90
+_SID_RE     = re.compile(r'^(?:[0-9]{3,12}|silva)$')
+_REPO       = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_MODEL      = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'yunet.onnx')  # YuNet face detector
 
 
 def load_key():
@@ -44,19 +47,60 @@ def load_key():
     return ''
 
 
-def crop_square(im):
-    im = ImageOps.exif_transpose(im).convert('RGB')
+_det = None
+def _face_detector():
+    """Build the YuNet face detector once; return None (and fall back) if cv2 or the model is missing."""
+    global _det
+    if _det is not None:
+        return _det if _det is not False else None
+    try:
+        import cv2
+        if not os.path.isfile(_MODEL):
+            _det = False; return None
+        _det = cv2.FaceDetectorYN_create(_MODEL, '', (320, 320), 0.6, 0.3, 5000)
+        return _det
+    except Exception:
+        _det = False; return None
+
+
+def _fallback_crop(im):
+    """Top-anchored square crop, used only when no face is detected (face is up top in a headshot)."""
     w, h = im.size
     s = min(w, h)
     if h > w:
-        top = int((h - s) * CROP_FRAC)
-        box = (0, top, s, top + s)
-    elif w > h:
-        left = int((w - s) / 2)
-        box = (left, 0, left + s, s)
-    else:
-        box = (0, 0, s, s)
-    return im.crop(box).resize((OUT_PX, OUT_PX), Image.LANCZOS)
+        top = int((h - s) * CROP_FRAC); return im.crop((0, top, s, top + s))
+    if w > h:
+        left = int((w - s) / 2); return im.crop((left, 0, left + s, s))
+    return im.crop((0, 0, s, s))
+
+
+def face_crop(im):
+    """Tight square centered on the largest detected face, sharpened and resized to OUT_PX. Falls back
+    to a top-anchored crop when no face / no detector is available."""
+    im = ImageOps.exif_transpose(im).convert('RGB')
+    W, H = im.size
+    sq = None
+    det = _face_detector()
+    if det is not None:
+        try:
+            import cv2, numpy as np
+            bgr = cv2.cvtColor(np.array(im), cv2.COLOR_RGB2BGR)
+            det.setInputSize((W, H))
+            _, faces = det.detect(bgr)
+            if faces is not None and len(faces):
+                x, y, w, h = max(faces, key=lambda r: r[2] * r[3])[:4]
+                cx = x + w / 2.0
+                cy = y + h / 2.0 - FACE_UPBIAS * h
+                s = min(max(w, h) * (1 + 2 * FACE_MARGIN), min(W, H))
+                l = max(0, min(cx - s / 2.0, W - s))
+                t = max(0, min(cy - s / 2.0, H - s))
+                sq = im.crop((int(l), int(t), int(l + s), int(t + s)))
+        except Exception:
+            sq = None
+    if sq is None:
+        sq = _fallback_crop(im)
+    sq = sq.resize((OUT_PX, OUT_PX), Image.LANCZOS)
+    return sq.filter(ImageFilter.UnsharpMask(radius=1.2, percent=60, threshold=2))
 
 
 def collect(src):
@@ -99,7 +143,7 @@ def main():
     with zipfile.ZipFile(buf, 'w', zipfile.ZIP_STORED) as z:
         for sid, path in sorted(items.items()):
             jb = io.BytesIO()
-            crop_square(Image.open(path)).save(jb, 'JPEG', quality=JPEG_Q, optimize=True)
+            face_crop(Image.open(path)).save(jb, 'JPEG', quality=JPEG_Q, optimize=True)
             z.writestr(sid + '.jpg', jb.getvalue())
     data = buf.getvalue()
     print('Prepared %d headshots (%s), %.0f KB zip.' % (

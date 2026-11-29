@@ -262,6 +262,15 @@ CRITIQUE_DIR = os.path.join(_data_dir(), 'critique')
 _SLUG_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,63}$')
 _PID_RE  = re.compile(r'^[a-z0-9_]{1,64}$')
 
+# Student headshots for the Attendance Manager roll-taker. Like critique photos these are student
+# images tied to names/ids, so they are FERPA PII: they live on the persistent disk OUTSIDE SERVE_DIR,
+# never in a repo, and are reachable only through the authed /api/camera/headshot* routes below
+# (blocked from the static catch-all in serve_file). One square JPEG per student id: headshots/<sid>.jpg.
+# 'silva.jpg' is Mr. Silva's own tile photo. Ids are replaced in place, so dropping a new photo for an
+# existing student just overwrites it.
+HEADSHOT_DIR = os.path.join(_data_dir(), 'headshots')
+_HSID_RE = re.compile(r'^(?:[0-9]{3,12}|silva)$')
+
 # Filenames that must never be handed out by the static-file catch-all (serve_file), no matter
 # which directory they actually resolve to. All of these hold student PII or credentials and are
 # meant to be reached only through their own authed /api/ routes.
@@ -1009,6 +1018,17 @@ def _attendance_roster():
         out.setdefault(period, []).append({'sid': sid, 'seat': seat, 'first': first, 'last': last})
     return out
 
+
+def _headshot_ids():
+    """Student ids (and 'silva') that currently have a headshot JPEG on the disk. The Attendance
+    Manager uses this so a tile shows a photo only where one exists, and falls back to initials
+    otherwise. Authenticated use only."""
+    try:
+        return sorted(os.path.splitext(f)[0] for f in os.listdir(HEADSHOT_DIR)
+                      if f.lower().endswith('.jpg'))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
 # ---------------------------------------------------------------------------
 # Camera-reservation eligibility: block a Silva PHOTO student who has MORE THAN
 # MISSING_LIMIT missing assignments in Silva's Photo courses. The check is LIVE
@@ -1308,6 +1328,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.require_auth():
                 return
             self.handle_critique_photo()
+        elif path == '/api/camera/headshot':
+            if not self.require_camera_auth():
+                return
+            self.handle_camera_headshot()
         elif path == '/api/inbox/list':
             if not self.require_camera_auth():
                 return
@@ -1389,12 +1413,13 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_camera_modify()        # PUBLIC: a student edits their own reservation (dates/items) before pickup
             return
         # Camera management: full login OR the shared camera password (scoped to cameras only)
-        if path in ('/api/camera/return', '/api/camera/status', '/api/camera/update', '/api/camera/delete', '/api/camera/asset', '/api/camera/garcia_roster', '/api/camera/mankin_roster', '/api/camera/card_hold', '/api/camera/card_return', '/api/camera/student_override', '/api/camera/student_ban', '/api/camera/blackout', '/api/camera/cancel_resv', '/api/camera/seatmap', '/api/camera/photowalk', '/api/camera/attendance'):
+        if path in ('/api/camera/return', '/api/camera/status', '/api/camera/update', '/api/camera/delete', '/api/camera/asset', '/api/camera/garcia_roster', '/api/camera/mankin_roster', '/api/camera/card_hold', '/api/camera/card_return', '/api/camera/student_override', '/api/camera/student_ban', '/api/camera/blackout', '/api/camera/cancel_resv', '/api/camera/seatmap', '/api/camera/photowalk', '/api/camera/attendance', '/api/camera/headshot_upload'):
             if not self.require_camera_auth():
                 return
             if path == '/api/camera/seatmap':  self.handle_camera_seatmap();  return
             if path == '/api/camera/photowalk': self.handle_camera_photowalk(); return
             if path == '/api/camera/attendance': self.handle_camera_attendance(); return
+            if path == '/api/camera/headshot_upload': self.handle_camera_headshot_upload(); return
             if path == '/api/camera/return':   self.handle_camera_return()   # mark returned
             elif path == '/api/camera/status': self.handle_camera_status()   # reserved -> out -> returned
             elif path == '/api/camera/update': self.handle_camera_update()   # edit a checkout
@@ -2530,7 +2555,78 @@ class Handler(BaseHTTPRequestHandler):
         locks = d.get('__locks__', {})
         self.json_response(200, {'date': date, 'roster': _attendance_roster(),
                                  'marks': d.get(date, {}), 'locks': locks.get(date, {}),
-                                 'dates': sorted(k for k in d.keys() if k != '__locks__')})
+                                 'dates': sorted(k for k in d.keys() if k != '__locks__'),
+                                 'photos': _headshot_ids()})
+
+    def handle_camera_headshot(self):
+        """AUTHED (camera key). Serve one student headshot JPEG from the disk store, straight into an
+        <img> (the client fetches it with the camera key and makes an object URL). Mirrors the critique
+        photo route: strict id, realpath containment, never the static catch-all."""
+        sid = parse_qs(urlparse(self.path).query).get('sid', [''])[0].strip()
+        if not _HSID_RE.match(sid):
+            self.json_response(400, {'error': 'bad request'}); return
+        fpath = os.path.join(HEADSHOT_DIR, sid + '.jpg')
+        base = os.path.realpath(HEADSHOT_DIR)
+        if not os.path.realpath(fpath).startswith(base + os.sep) or not os.path.isfile(fpath):
+            self.json_response(404, {'error': 'not found'}); return
+        with open(fpath, 'rb') as f:
+            img = f.read()
+        self.send_response(200)
+        self.send_header('Content-Type', 'image/jpeg')
+        self.send_header('Cache-Control', 'private, max-age=86400')
+        self.send_header('Content-Length', len(img))
+        self._cors_headers()
+        self.end_headers()
+        self.wfile.write(img)
+
+    def handle_camera_headshot_upload(self):
+        """AUTHED (camera key / API key). Merge a ZIP of <sid>.jpg headshots into the disk store. Each
+        member must be a bare '<digits>.jpg' (or 'silva.jpg') and a real JPEG; anything else is skipped
+        and reported. Existing ids are replaced atomically, others left alone, so a partial drop is fine."""
+        length = int(self.headers.get('Content-Length', 0))
+        if length <= 0:
+            self.json_response(400, {'error': 'empty body'}); return
+        if length > 200_000_000:
+            self.json_response(413, {'error': 'upload too large'}); return
+        tmp_zip = tempfile.NamedTemporaryFile(prefix='headshots_', suffix='.zip', delete=False)
+        try:
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 1 << 20))
+                if not chunk:
+                    break
+                tmp_zip.write(chunk)
+                remaining -= len(chunk)
+            tmp_zip.close()
+            os.makedirs(HEADSHOT_DIR, exist_ok=True)
+            written = 0
+            skipped = []
+            with zipfile.ZipFile(tmp_zip.name) as zf:
+                for name in zf.namelist():
+                    if name.endswith('/'):
+                        continue
+                    base = os.path.basename(name)
+                    sid = os.path.splitext(base)[0]
+                    if base != name or not base.lower().endswith('.jpg') or not _HSID_RE.match(sid):
+                        skipped.append(name); continue
+                    data = zf.read(name)
+                    if data[:2] != b'\xff\xd8':   # JPEG magic (SOI)
+                        skipped.append(name); continue
+                    dest = os.path.join(HEADSHOT_DIR, sid + '.jpg')
+                    tmp = dest + '.tmp'
+                    with open(tmp, 'wb') as f:
+                        f.write(data)
+                    os.replace(tmp, dest)
+                    written += 1
+            self.json_response(200, {'ok': True, 'written': written, 'skipped': skipped,
+                                     'total': len(_headshot_ids())})
+        except zipfile.BadZipFile:
+            self.json_response(400, {'error': 'not a valid zip'})
+        finally:
+            try:
+                os.unlink(tmp_zip.name)
+            except OSError:
+                pass
 
     def handle_camera_photowalk(self):
         """AUTHED (camera key). Photo Walk Log store: action = save | list | get.
@@ -3311,6 +3407,10 @@ class Handler(BaseHTTPRequestHandler):
         # If a deploy ever lacked the persistent disk, _data_dir() would fall back to SERVE_DIR and put
         # critique/<slug>/... back in reach of this catch-all; block the whole prefix so it never is.
         if path == 'critique' or path.startswith('critique/'):
+            self.send_error(404)
+            return
+        # Student headshots are FERPA PII served only via the authed /api/camera/headshot* routes.
+        if path == 'headshots' or path.startswith('headshots/'):
             self.send_error(404)
             return
         filepath = os.path.join(SERVE_DIR, path)

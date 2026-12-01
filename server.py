@@ -21,6 +21,7 @@ import base64
 import gzip
 import threading
 import re
+import hmac
 import zipfile
 import shutil
 import tempfile
@@ -31,6 +32,12 @@ PORT         = int(os.environ.get('PORT', 8080))
 CANVAS_HOST  = 'smjuhsd.instructure.com'
 CANVAS_TOKEN = os.environ.get('CANVAS_TOKEN', '').strip()
 API_KEY      = os.environ.get('API_KEY', '')
+# Secret for the Claude Chat Canvas connector (the "R.I.V.A. PV CHAT" quarterback).
+# Sent by claude.ai as a custom request header on the /mcp endpoint. The connector is
+# CONTENT-ONLY: it can read and write Canvas pages and assignments in Mr. Silva's own
+# courses, and nothing else. It never touches grades, submissions, rosters, enrollments,
+# or any student data. If MCP_KEY is unset the whole /mcp endpoint stays closed (401).
+MCP_KEY      = os.environ.get('MCP_KEY', '').strip()
 # Camera-reservation eligibility: a Silva PHOTO student with MORE THAN this many missing
 # assignments (in Silva's Photo Canvas courses) is blocked from reserving until they turn work in.
 # Garcia's students are never gated (they are not in Silva's courses, and we skip the check for them).
@@ -1220,6 +1227,339 @@ def verify_firebase_token(id_token_str):
 
 
 # ---------------------------------------------------------------------------
+# Claude Chat Canvas connector (remote MCP, content-only)
+# ---------------------------------------------------------------------------
+# A Model Context Protocol endpoint at POST /mcp that lets the "R.I.V.A. PV CHAT"
+# quarterback (claude.ai, custom connector) read and write Canvas PAGES and
+# ASSIGNMENTS in Mr. Silva's own courses, reusing this server's Canvas token.
+#
+# HARD SCOPE: pages and assignments only. Every tool builds its Canvas path from a
+# numeric course_id (and a numeric assignment_id or a slug page_url), so there is no
+# way to reach /submissions, /students, /enrollments, /users, or the gradebook through
+# it. No raw-path passthrough tool is exposed. Grades, rosters, and student data never
+# flow through this connector; those stay on the authed dashboard routes.
+#
+# Transport: JSON-RPC 2.0 over Streamable HTTP, stateless (no session id needed).
+# Auth: the MCP_KEY secret, sent by claude.ai as a custom request header.
+
+_MCP_PROTOCOL_VERSIONS = {'2025-06-18', '2025-03-26', '2024-11-05'}
+_MCP_DEFAULT_PROTOCOL  = '2025-06-18'
+
+_MCP_INSTRUCTIONS = (
+    "This connector edits ONLY Canvas pages and assignments in Mr. Silva's courses. "
+    "It cannot read or change grades, student submissions, rosters, or any student data. "
+    "Call list_courses first to get the numeric course_id, then read with get_page / "
+    "get_assignment before updating. New pages and assignments are created UNPUBLISHED "
+    "unless you pass published:true, so Mr. Silva can review them first. For student-facing "
+    "Canvas content, follow the PVHS angular framework (zero radius, bright teal, bilingual "
+    "EN/ES, no em dashes)."
+)
+
+def _canvas_api(method, path, payload=None, timeout=15):
+    """Isolated Canvas caller for the MCP connector. Returns (status, data).
+    Mirrors the dashboard's Canvas helpers but kept separate so nothing here can affect
+    the existing proxy, eligibility, or grade routes."""
+    if not CANVAS_TOKEN:
+        return (503, {'error': 'Canvas token not configured on the server'})
+    ctx = ssl.create_default_context()
+    conn = http.client.HTTPSConnection(CANVAS_HOST, timeout=timeout, context=ctx)
+    headers = {
+        'Authorization': f'Bearer {CANVAS_TOKEN}',
+        'User-Agent': 'PVHS-Dashboard-MCP/1.0',
+        'Accept': 'application/json',
+    }
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status >= 400:
+            print(f'[mcp] canvas {method} {path} -> {resp.status}: {raw[:200]}')
+        try:
+            data = json.loads(raw) if raw else {}
+        except Exception:
+            data = {'raw': raw[:500].decode('utf-8', 'replace')}
+        return (resp.status, data)
+    except Exception as e:
+        print(f'[mcp] canvas {method} {path} error: {e}')
+        return (502, {'error': str(e)})
+    finally:
+        conn.close()
+
+def _mcp_canvas_err(action, status, data):
+    detail = json.dumps(data, ensure_ascii=False)[:300] if not isinstance(data, str) else data[:300]
+    return f'Canvas could not {action} (HTTP {status}). {detail}'
+
+def _mcp_course_id(args):
+    cid = str(args.get('course_id', '')).strip()
+    if not cid.isdigit():
+        raise ValueError('course_id must be the numeric Canvas course id (call list_courses to find it)')
+    return cid
+
+def _mcp_numeric(args, key):
+    v = str(args.get(key, '')).strip()
+    if not v.isdigit():
+        raise ValueError(f'{key} must be numeric')
+    return v
+
+def _mcp_page_url(args):
+    u = str(args.get('page_url', '')).strip()
+    if not re.match(r'^[A-Za-z0-9._~-]+$', u):
+        raise ValueError('page_url must be the page url slug (letters, numbers, dashes), from list_pages')
+    return u
+
+# --- Tool implementations (each returns (text, is_error)) ---
+
+def _mcp_list_courses(args):
+    st, data = _canvas_api('GET', '/api/v1/courses?enrollment_type=teacher&enrollment_state=active&per_page=100')
+    if st != 200 or not isinstance(data, list):
+        return (_mcp_canvas_err('list your courses', st, data), True)
+    out = [{'course_id': c.get('id'), 'name': c.get('name'), 'course_code': c.get('course_code')}
+           for c in data if isinstance(c, dict)]
+    return (json.dumps(out, ensure_ascii=False, indent=2), False)
+
+def _mcp_list_pages(args):
+    cid = _mcp_course_id(args)
+    st, data = _canvas_api('GET', f'/api/v1/courses/{cid}/pages?per_page=100&sort=updated_at&order=desc')
+    if st != 200 or not isinstance(data, list):
+        return (_mcp_canvas_err('list pages', st, data), True)
+    out = [{'title': p.get('title'), 'page_url': p.get('url'),
+            'published': p.get('published'), 'updated_at': p.get('updated_at')}
+           for p in data if isinstance(p, dict)]
+    return (json.dumps(out, ensure_ascii=False, indent=2), False)
+
+def _mcp_get_page(args):
+    cid = _mcp_course_id(args); url = _mcp_page_url(args)
+    st, data = _canvas_api('GET', f'/api/v1/courses/{cid}/pages/{url}')
+    if st != 200 or not isinstance(data, dict):
+        return (_mcp_canvas_err('get that page', st, data), True)
+    out = {'title': data.get('title'), 'page_url': data.get('url'),
+           'published': data.get('published'), 'html_url': data.get('html_url'),
+           'body': data.get('body')}
+    return (json.dumps(out, ensure_ascii=False, indent=2), False)
+
+def _mcp_create_page(args):
+    cid = _mcp_course_id(args)
+    title = str(args.get('title', '')).strip()
+    if not title:
+        raise ValueError('title is required')
+    wp = {'title': title, 'body': args.get('body') or '', 'published': bool(args.get('published', False))}
+    st, data = _canvas_api('POST', f'/api/v1/courses/{cid}/pages', {'wiki_page': wp})
+    if st not in (200, 201) or not isinstance(data, dict):
+        return (_mcp_canvas_err('create the page', st, data), True)
+    return (json.dumps({'ok': True, 'action': 'created', 'title': data.get('title'),
+                        'page_url': data.get('url'), 'html_url': data.get('html_url'),
+                        'published': data.get('published')}, ensure_ascii=False, indent=2), False)
+
+def _mcp_update_page(args):
+    cid = _mcp_course_id(args); url = _mcp_page_url(args)
+    wp = {}
+    if str(args.get('title', '')).strip():
+        wp['title'] = str(args['title'])
+    if 'body' in args:
+        wp['body'] = args.get('body') or ''
+    if 'published' in args:
+        wp['published'] = bool(args['published'])
+    if not wp:
+        raise ValueError('Provide at least one of title, body, or published to update')
+    st, data = _canvas_api('PUT', f'/api/v1/courses/{cid}/pages/{url}', {'wiki_page': wp})
+    if st not in (200, 201) or not isinstance(data, dict):
+        return (_mcp_canvas_err('update the page', st, data), True)
+    return (json.dumps({'ok': True, 'action': 'updated', 'title': data.get('title'),
+                        'page_url': data.get('url'), 'html_url': data.get('html_url'),
+                        'published': data.get('published')}, ensure_ascii=False, indent=2), False)
+
+def _mcp_list_assignments(args):
+    cid = _mcp_course_id(args)
+    st, data = _canvas_api('GET', f'/api/v1/courses/{cid}/assignments?per_page=100')
+    if st != 200 or not isinstance(data, list):
+        return (_mcp_canvas_err('list assignments', st, data), True)
+    out = [{'assignment_id': a.get('id'), 'name': a.get('name'), 'published': a.get('published'),
+            'points_possible': a.get('points_possible'), 'due_at': a.get('due_at')}
+           for a in data if isinstance(a, dict)]
+    return (json.dumps(out, ensure_ascii=False, indent=2), False)
+
+def _mcp_get_assignment(args):
+    cid = _mcp_course_id(args); aid = _mcp_numeric(args, 'assignment_id')
+    st, data = _canvas_api('GET', f'/api/v1/courses/{cid}/assignments/{aid}')
+    if st != 200 or not isinstance(data, dict):
+        return (_mcp_canvas_err('get that assignment', st, data), True)
+    out = {'assignment_id': data.get('id'), 'name': data.get('name'), 'published': data.get('published'),
+           'points_possible': data.get('points_possible'), 'due_at': data.get('due_at'),
+           'submission_types': data.get('submission_types'), 'html_url': data.get('html_url'),
+           'description': data.get('description')}
+    return (json.dumps(out, ensure_ascii=False, indent=2), False)
+
+def _mcp_create_assignment(args):
+    cid = _mcp_course_id(args)
+    name = str(args.get('name', '')).strip()
+    if not name:
+        raise ValueError('name is required')
+    a = {'name': name}
+    if 'description' in args:
+        a['description'] = args.get('description') or ''
+    if args.get('points_possible') is not None:
+        a['points_possible'] = args['points_possible']
+    if 'published' in args:
+        a['published'] = bool(args['published'])
+    if args.get('due_at'):
+        a['due_at'] = str(args['due_at'])
+    stypes = args.get('submission_types')
+    a['submission_types'] = stypes if (isinstance(stypes, list) and stypes) else ['online_upload', 'online_text_entry']
+    st, data = _canvas_api('POST', f'/api/v1/courses/{cid}/assignments', {'assignment': a})
+    if st not in (200, 201) or not isinstance(data, dict):
+        return (_mcp_canvas_err('create the assignment', st, data), True)
+    return (json.dumps({'ok': True, 'action': 'created', 'assignment_id': data.get('id'),
+                        'name': data.get('name'), 'html_url': data.get('html_url'),
+                        'published': data.get('published')}, ensure_ascii=False, indent=2), False)
+
+def _mcp_update_assignment(args):
+    cid = _mcp_course_id(args); aid = _mcp_numeric(args, 'assignment_id')
+    a = {}
+    if str(args.get('name', '')).strip():
+        a['name'] = str(args['name'])
+    if 'description' in args:
+        a['description'] = args.get('description') or ''
+    if args.get('points_possible') is not None:
+        a['points_possible'] = args['points_possible']
+    if 'published' in args:
+        a['published'] = bool(args['published'])
+    if 'due_at' in args:
+        a['due_at'] = str(args['due_at']) if args.get('due_at') else None
+    if isinstance(args.get('submission_types'), list) and args['submission_types']:
+        a['submission_types'] = args['submission_types']
+    if not a:
+        raise ValueError('Provide at least one field to update')
+    st, data = _canvas_api('PUT', f'/api/v1/courses/{cid}/assignments/{aid}', {'assignment': a})
+    if st not in (200, 201) or not isinstance(data, dict):
+        return (_mcp_canvas_err('update the assignment', st, data), True)
+    return (json.dumps({'ok': True, 'action': 'updated', 'assignment_id': data.get('id'),
+                        'name': data.get('name'), 'html_url': data.get('html_url'),
+                        'published': data.get('published')}, ensure_ascii=False, indent=2), False)
+
+_MCP_DISPATCH = {
+    'list_courses':      _mcp_list_courses,
+    'list_pages':        _mcp_list_pages,
+    'get_page':          _mcp_get_page,
+    'create_page':       _mcp_create_page,
+    'update_page':       _mcp_update_page,
+    'list_assignments':  _mcp_list_assignments,
+    'get_assignment':    _mcp_get_assignment,
+    'create_assignment': _mcp_create_assignment,
+    'update_assignment': _mcp_update_assignment,
+}
+
+def _mcp_run_tool(name, args):
+    fn = _MCP_DISPATCH.get(name)
+    if not fn:
+        return (f'Unknown tool: {name}', True)
+    if not isinstance(args, dict):
+        args = {}
+    try:
+        return fn(args)
+    except ValueError as e:
+        return (f'Input error: {e}', True)
+    except Exception as e:
+        print(f'[mcp] tool {name} error: {e}')
+        return (f'Error running {name}: {e}', True)
+
+_MCP_TOOLS = [
+    {
+        'name': 'list_courses',
+        'description': "List Mr. Silva's active Canvas courses with their numeric course_id. Call this first; every other tool needs the course_id.",
+        'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+    },
+    {
+        'name': 'list_pages',
+        'description': 'List the pages in a course (title, page_url slug, published, last updated). Use the page_url with get_page or update_page.',
+        'inputSchema': {'type': 'object', 'properties': {
+            'course_id': {'type': 'string', 'description': 'Numeric Canvas course id from list_courses'},
+        }, 'required': ['course_id'], 'additionalProperties': False},
+    },
+    {
+        'name': 'get_page',
+        'description': 'Read one Canvas page, including its full HTML body, so you can review or edit it.',
+        'inputSchema': {'type': 'object', 'properties': {
+            'course_id': {'type': 'string'},
+            'page_url': {'type': 'string', 'description': 'The page url slug from list_pages'},
+        }, 'required': ['course_id', 'page_url'], 'additionalProperties': False},
+    },
+    {
+        'name': 'create_page',
+        'description': 'Create a new Canvas page from an HTML body. Created UNPUBLISHED unless published:true, so Mr. Silva can review it first.',
+        'inputSchema': {'type': 'object', 'properties': {
+            'course_id': {'type': 'string'},
+            'title': {'type': 'string'},
+            'body': {'type': 'string', 'description': 'Full HTML for the page'},
+            'published': {'type': 'boolean', 'description': 'Default false (draft)'},
+        }, 'required': ['course_id', 'title', 'body'], 'additionalProperties': False},
+    },
+    {
+        'name': 'update_page',
+        'description': 'Update an existing Canvas page. Provide any of title, body (full HTML, replaces the old body), or published.',
+        'inputSchema': {'type': 'object', 'properties': {
+            'course_id': {'type': 'string'},
+            'page_url': {'type': 'string'},
+            'title': {'type': 'string'},
+            'body': {'type': 'string', 'description': 'Full HTML; replaces the whole page body'},
+            'published': {'type': 'boolean'},
+        }, 'required': ['course_id', 'page_url'], 'additionalProperties': False},
+    },
+    {
+        'name': 'list_assignments',
+        'description': 'List a course\'s assignments (assignment_id, name, points, due date, published).',
+        'inputSchema': {'type': 'object', 'properties': {
+            'course_id': {'type': 'string'},
+        }, 'required': ['course_id'], 'additionalProperties': False},
+    },
+    {
+        'name': 'get_assignment',
+        'description': 'Read one assignment, including its full HTML description.',
+        'inputSchema': {'type': 'object', 'properties': {
+            'course_id': {'type': 'string'},
+            'assignment_id': {'type': 'string'},
+        }, 'required': ['course_id', 'assignment_id'], 'additionalProperties': False},
+    },
+    {
+        'name': 'create_assignment',
+        'description': 'Create a new assignment. Created UNPUBLISHED unless published:true. submission_types defaults to online upload + text entry.',
+        'inputSchema': {'type': 'object', 'properties': {
+            'course_id': {'type': 'string'},
+            'name': {'type': 'string'},
+            'description': {'type': 'string', 'description': 'Full HTML instructions'},
+            'points_possible': {'type': 'number'},
+            'due_at': {'type': 'string', 'description': 'ISO 8601, e.g. 2026-12-15T23:59:00-08:00'},
+            'published': {'type': 'boolean', 'description': 'Default false (draft)'},
+            'submission_types': {'type': 'array', 'items': {'type': 'string'}},
+        }, 'required': ['course_id', 'name'], 'additionalProperties': False},
+    },
+    {
+        'name': 'update_assignment',
+        'description': 'Update an existing assignment. Provide any of name, description (full HTML), points_possible, due_at, published, submission_types.',
+        'inputSchema': {'type': 'object', 'properties': {
+            'course_id': {'type': 'string'},
+            'assignment_id': {'type': 'string'},
+            'name': {'type': 'string'},
+            'description': {'type': 'string'},
+            'points_possible': {'type': 'number'},
+            'due_at': {'type': 'string'},
+            'published': {'type': 'boolean'},
+            'submission_types': {'type': 'array', 'items': {'type': 'string'}},
+        }, 'required': ['course_id', 'assignment_id'], 'additionalProperties': False},
+    },
+]
+
+def _mcp_ok(mid, result):
+    return {'jsonrpc': '2.0', 'id': mid, 'result': result}
+
+def _mcp_err(mid, code, message):
+    return {'jsonrpc': '2.0', 'id': mid, 'error': {'code': code, 'message': message}}
+
+
+# ---------------------------------------------------------------------------
 # Request handler
 # ---------------------------------------------------------------------------
 
@@ -1271,6 +1611,92 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    # -- MCP connector auth + transport (Claude Chat -> Canvas pages/assignments) --
+
+    def check_mcp_auth(self):
+        """The Canvas connector secret, sent by claude.ai as a custom request header.
+        Accepts the MCP_KEY in X-API-Key, X-MCP-Key, or Authorization: Bearer. Closed
+        entirely (returns False) until MCP_KEY is set in the environment."""
+        if not MCP_KEY:
+            return False
+        supplied = (self.headers.get('X-API-Key', '') or self.headers.get('X-MCP-Key', '')).strip()
+        if not supplied:
+            auth = self.headers.get('Authorization', '')
+            if auth.startswith('Bearer '):
+                supplied = auth[7:].strip()
+        return bool(supplied) and hmac.compare_digest(supplied, MCP_KEY)
+
+    def handle_mcp_get(self):
+        """claude.ai may GET /mcp to open an optional server->client SSE stream. This
+        server is stateless and does not offer one, so per the spec return 405."""
+        self.send_response(405)
+        self.send_header('Allow', 'POST')
+        self._cors_headers()
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def handle_mcp(self):
+        """POST /mcp: JSON-RPC 2.0 over Streamable HTTP for the Canvas connector."""
+        if not self.check_mcp_auth():
+            self.json_response(401, {'error': 'Unauthorized'})
+            return
+        data = self._read_json_body()
+        if data is None:
+            return
+        msgs = data if isinstance(data, list) else [data]
+        responses = []
+        for m in msgs:
+            r = self._mcp_handle_one(m)
+            if r is not None:
+                responses.append(r)
+        if not responses:
+            # Body held only notifications/responses: ack with 202 and no body.
+            self.send_response(202)
+            self._cors_headers()
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        out = responses if isinstance(data, list) else responses[0]
+        self.json_response(200, out)
+
+    def _mcp_handle_one(self, m):
+        if not isinstance(m, dict):
+            return _mcp_err(None, -32600, 'Invalid Request')
+        method = m.get('method')
+        params = m.get('params') or {}
+        # JSON-RPC notifications (no "id") never get a response.
+        if 'id' not in m:
+            return None
+        mid = m.get('id')
+        if method == 'initialize':
+            req_ver = str(params.get('protocolVersion') or '').strip()
+            ver = req_ver if req_ver in _MCP_PROTOCOL_VERSIONS else _MCP_DEFAULT_PROTOCOL
+            return _mcp_ok(mid, {
+                'protocolVersion': ver,
+                'capabilities': {'tools': {'listChanged': False}},
+                'serverInfo': {'name': 'PVHS Canvas', 'version': '1.0.0'},
+                'instructions': _MCP_INSTRUCTIONS,
+            })
+        if method == 'ping':
+            return _mcp_ok(mid, {})
+        if method == 'tools/list':
+            return _mcp_ok(mid, {'tools': _MCP_TOOLS})
+        if method == 'resources/list':
+            return _mcp_ok(mid, {'resources': []})
+        if method == 'resources/templates/list':
+            return _mcp_ok(mid, {'resourceTemplates': []})
+        if method == 'prompts/list':
+            return _mcp_ok(mid, {'prompts': []})
+        if method == 'tools/call':
+            name = params.get('name')
+            args = params.get('arguments') or {}
+            text, is_error = _mcp_run_tool(name, args)
+            return _mcp_ok(mid, {
+                'content': [{'type': 'text', 'text': text}],
+                'isError': bool(is_error),
+            })
+        return _mcp_err(mid, -32601, f'Method not found: {method}')
+
     def handle_leaderboard(self):
         """PUBLIC: period-level missing-assignment standings for the classroom-screen embed.
         Only aggregate counts are returned, never a student name or id."""
@@ -1311,6 +1737,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == '/mcp':
+            self.handle_mcp_get()
+            return
         if path.startswith('/api/v1/'):
             if not self.require_auth():
                 return
@@ -1399,6 +1828,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        # Claude Chat Canvas connector (own secret header; content-only pages/assignments).
+        if path == '/mcp':
+            self.handle_mcp()
+            return
         # PUBLIC student checkout (no auth: the static site can't hold a secret key).
         # Validated server-side; resolves the ID to a name without echoing it back.
         if path == '/api/camera/checkout':
@@ -1493,6 +1926,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_DELETE(self):
+        # claude.ai may DELETE /mcp to end a session; this server is stateless, so just ack.
+        if urlparse(self.path).path == '/mcp':
+            self.json_response(200, {'ok': True})
+            return
         if not self.require_auth():
             return
         if urlparse(self.path).path.startswith('/api/v1/'):

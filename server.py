@@ -1107,22 +1107,35 @@ def _canvas_health_check():
     return (ok, st)
 
 def _silva_photo_course_ids():
-    """Silva's available PHOTO course IDs (the Canvas token is Silva's). Cached 1h.
-    Returns a list of course-id strings, or [] if none/undetermined."""
+    """Silva's CURRENT-TERM available PHOTO course IDs (the Canvas token is Silva's). Cached 1h.
+    Only the NEWEST Canvas term is counted, so last year's still-"available" Photo shells never inflate
+    a returning student's missing count (the gate was counting last year's Photo 1A/1B, so a Photo 2
+    student carried prior-year missing work and got wrongly blocked). Terms are created in order, so the
+    current term always has the largest enrollment_term_id. Self-advancing every semester, no maintenance.
+    (Chris 2026-11-30.) Returns a list of course-id strings, or [] if none/undetermined."""
     now = time.time()
     if _photo_courses_cache['ids'] is not None and now < _photo_courses_cache['exp']:
         return _photo_courses_cache['ids']
     _status, courses, _link = _canvas_get_json(
-        '/api/v1/courses?enrollment_type=teacher&state[]=available&per_page=100')
+        '/api/v1/courses?enrollment_type=teacher&state[]=available&per_page=100&include[]=term')
     if isinstance(courses, list):
-        ids = []
+        photo = []
         for c in courses:
             name = ((c.get('name') or '') + ' ' + (c.get('course_code') or '')).lower()
             if 'photo' in name and c.get('id') is not None:
-                ids.append(str(c['id']))
+                tid = c.get('enrollment_term_id')
+                if tid is None:
+                    tid = (c.get('term') or {}).get('id')
+                photo.append((str(c['id']), tid))
+        term_ids = [t for _, t in photo if t is not None]
+        if term_ids:
+            cur = max(term_ids)                       # newest term = current term
+            ids = [cid for cid, t in photo if t == cur]
+        else:
+            ids = [cid for cid, _ in photo]           # no term data: fall back to all photo courses
         _photo_courses_cache['ids'] = ids            # cache only a definite answer
         _photo_courses_cache['exp'] = now + 3600
-        print(f'[eligibility] Silva photo course ids: {ids}')
+        print(f'[eligibility] Silva CURRENT-term photo course ids: {ids} (term={max(term_ids) if term_ids else "n/a"})')
         return ids
     return []   # API failure: leave cache empty so we retry next time
 

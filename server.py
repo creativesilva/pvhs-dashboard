@@ -395,6 +395,143 @@ def _log_checkout_event(c, action, detail=''):
     except Exception as e:
         print(f'[events] log_checkout failed: {e}')
 
+# -- VIP Pass rewards (Chris 2026-12-03) ---------------------------------------------------------
+# Rental rewards for the Silva + Garcia Photo pools. Server is the source of truth so a pass cannot be
+# reused from a browser. Rules (LOCKED by Mr. Silva 2026-12-03):
+#   * 25 points for every rental returned ON TIME (by the end of lunch on the due day). A late return earns 0.
+#   * One VIP Pass every 250 lifetime points (250, 500, 750, ...). Levels never reset.
+#   * A student can hold at most 3 passes. Passes earned while holding 3 are not banked.
+#   * Unused passes expire at the end of each semester (PVHS calendar: Dec 18, 2026 and Jun 9, 2027).
+#   * One pass per rental: it adds one extra school day to a camera-kit rental, with no teacher request.
+#   * At most 2 VIP rentals out at once per teacher pool. Camera kits only.
+VIP_POINTS_PER_RENTAL = 25
+VIP_POINTS_PER_PASS = 250
+VIP_MAX_HELD = 3
+VIP_MAX_OUT_PER_POOL = 2
+VIP_POOLS = ('silva', 'garcia')
+# On time = returned on or before the due day, and on the due day by the end of lunch (Chris 2026-12-03:
+# "they earn the points as long as they get it in before the end of lunch"). Internal rule, never shown to
+# students. 13:05 covers the latest regular lunch bell. Records from before this rule have no return time
+# and are judged by the date alone.
+VIP_ON_TIME_BY = '13:05'
+
+def _pacific_hm():
+    """Current Pacific wall-clock time as HH:MM (the server itself may run on UTC)."""
+    try:
+        from zoneinfo import ZoneInfo
+        import datetime
+        return datetime.datetime.now(ZoneInfo('America/Los_Angeles')).strftime('%H:%M')
+    except Exception:
+        t = time.gmtime(time.time() - 8 * 3600)
+        return time.strftime('%H:%M', t)
+
+# Last day of each semester, from the PVHS school calendar (pvhs_tools/schedule-data.js: Sem 1 Aug 13 to
+# Dec 18, 2026 (finals Dec 16-18); Sem 2 Jan 14 to Jun 9, 2027). Unused passes expire the day after. Add next
+# year's two dates when the district publishes them; until then the Jan 1 / Jul 1 fallback keeps working.
+VIP_SEMESTER_ENDS = ['2026-12-18', '2027-06-09']
+
+def _vip_term(day):
+    """(start, end) of the semester that contains `day` (YYYY-MM-DD). Break days belong to the NEXT semester,
+    so a pass earned over winter break counts toward spring."""
+    prev = ''
+    for end in VIP_SEMESTER_ENDS:
+        if day <= end:
+            if prev:
+                import datetime
+                y, m, d = (int(x) for x in prev.split('-'))
+                start = (datetime.date(y, m, d) + datetime.timedelta(days=1)).isoformat()
+            else:
+                start = day[:4] + ('-01-01' if int(day[5:7]) < 7 else '-07-01')
+            return start, end
+        prev = end
+    y, m = day[:4], int(day[5:7] or 1)
+    return (y + '-01-01', y + '-06-30') if m < 7 else (y + '-07-01', y + '-12-31')
+
+def _vip_term_start(day):
+    return _vip_term(day)[0]
+
+def _vip_groups(sid, items=None):
+    """A student's bookings grouped like My Reservations (camera + its gear = one rental)."""
+    groups = {}
+    for c in (items if items is not None else load_checkouts()):
+        if str(c.get('student_id', '')).strip() != sid:
+            continue
+        groups.setdefault(c.get('group') or c.get('id'), []).append(c)
+    return list(groups.values())
+
+def _vip_out_count(pool, items=None):
+    """VIP rentals currently live (reserved or out) for one teacher pool."""
+    n = 0
+    for c in (items if items is not None else load_checkouts()):
+        if c.get('vip') and c.get('kind') != 'equipment' and status_of(c) != 'returned' \
+                and (c.get('vip_pool') or '') == pool:
+            n += 1
+    return n
+
+def _vip_rewards(sid, pool='', items=None):
+    """Points, VIP balance, and progress for one student. Pure read; safe to call on every page load.
+    Pass `items` (the loaded checkouts) when scoring many students at once."""
+    sid = str(sid or '').strip()
+    today = time.strftime('%Y-%m-%d')
+    term, term_end = _vip_term(today)
+    earned = []   # (date, +1) each time lifetime points cross a multiple of 250
+    uses = []     # (date, -1) each VIP rental started this semester
+    on_time = late = 0
+    returns = []
+    for grp in _vip_groups(sid, items):
+        sts = [status_of(c) for c in grp]
+        anchor = next((c for c in grp if c.get('kind') != 'equipment'), grp[0])
+        if any(c.get('vip') for c in grp):
+            vd = str(anchor.get('vip_date') or anchor.get('created', '')[:10] or anchor.get('out', ''))
+            if vd >= term:
+                uses.append((vd, -1))
+        if sts and all(s == 'returned' for s in sts):
+            rd = max(str(c.get('returned_date') or '') for c in grp) or str(anchor.get('due', ''))
+            due_d = str(anchor.get('due', ''))
+            ra = str(anchor.get('returned_at') or '')
+            if (rd and due_d and rd > due_d) or (rd == due_d and ra and ra > VIP_ON_TIME_BY):
+                late += 1
+            else:
+                on_time += 1
+                returns.append(rd or today)
+    pts = 0
+    for rd in sorted(returns):
+        before = pts // VIP_POINTS_PER_PASS
+        pts += VIP_POINTS_PER_RENTAL
+        if pts // VIP_POINTS_PER_PASS > before and rd >= term:
+            earned.append((rd, 1))
+    held = 0
+    for _d, delta in sorted(earned + uses, key=lambda e: (e[0], e[1])):   # same day: use before earn
+        held = min(VIP_MAX_HELD, held + delta) if delta > 0 else max(0, held + delta)
+    pool = pool or ''
+    out_now = _vip_out_count(pool, items) if pool else 0
+    return {'points': pts, 'on_time': on_time, 'late': late, 'vip': held, 'vip_max': VIP_MAX_HELD,
+            'to_next': VIP_POINTS_PER_PASS - (pts % VIP_POINTS_PER_PASS), 'per_pass': VIP_POINTS_PER_PASS,
+            'per_rental': VIP_POINTS_PER_RENTAL, 'term_start': term, 'expires': term_end,
+            'eligible': pool in VIP_POOLS, 'pool_full': out_now >= VIP_MAX_OUT_PER_POOL}
+
+def _vip_board(items):
+    """Teacher-only: every Silva / Garcia student with points, best first (for the console's VIP list)."""
+    seen, board = set(), []
+    for c in items:
+        sid = str(c.get('student_id', '')).strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        r = resolve_student(sid)
+        if not r.get('found'):
+            continue
+        pool = _pool_for_student(r)
+        if pool not in VIP_POOLS:
+            continue
+        rw = _vip_rewards(sid, pool, items)
+        if rw['points'] <= 0 and rw['vip'] <= 0:
+            continue
+        board.append({'student_id': sid, 'name': r.get('name', ''), 'period': r.get('period', ''), 'pool': pool,
+                      'points': rw['points'], 'vip': rw['vip'], 'on_time': rw['on_time'], 'late': rw['late']})
+    board.sort(key=lambda b: (-b['vip'], -b['points'], b['name']))
+    return board
+
 def _ban_status(sid):
     """Reservation lockout for one student, read from the overrides store. 'ban_until' is a YYYY-MM-DD
     date (the day the lockout lifts), the string 'permanent', or empty. A date in the past counts as
@@ -749,7 +886,11 @@ def stamp_status(c, new):
         c['returned_date'] = ''
     elif new == 'returned':
         c['returned'] = True
+        if not c.get('returned_date'):
+            c['returned_at'] = _pacific_hm()   # VIP rewards: on time means in by the end of lunch on the due day
         c['returned_date'] = c.get('returned_date') or time.strftime('%Y-%m-%d')
+    if new != 'returned':
+        c.pop('returned_at', None)
     return new
 
 # Light per-IP rate limit for the public ID-confirm lookup (deters roster harvesting).
@@ -2438,6 +2579,7 @@ class Handler(BaseHTTPRequestHandler):
                                  'p2_grants': [sid for sid, ov in _ROSTER_OVERRIDES.items() if ov.get('p2')],
                                  'bans': {sid: _ban_status(sid) for sid, ov in _ROSTER_OVERRIDES.items() if ov.get('ban_until')},
                                  'equipment': equip, 'equipment_oos': equip_oos,
+                                 'vip_board': _vip_board(items),   # teacher-only (this feed requires the camera key); NEVER add to the public calendar
                                  'equipment_units': EQUIPMENT_UNITS, 'equipment_types': EQUIPMENT_TYPE_LABELS})
 
     def handle_camera_assets(self):
@@ -3276,6 +3418,18 @@ class Handler(BaseHTTPRequestHandler):
             if _dup:
                 self.json_response(409, {'error': 'You can only reserve one camera per day. You already have one for that day.'})
                 return
+        vip = (not is_teacher) and (not is_request) and bool(data.get('vip'))
+        vip_pool = ''
+        if vip:
+            _vr = resolve_student(sid)
+            vip_pool = _pool_for_student(_vr) if _vr.get('found') else ''
+            _rw = _vip_rewards(sid_digits or sid, vip_pool)
+            if not _rw['eligible']:
+                self.json_response(403, {'error': 'VIP Passes are not available for your class yet.'}); return
+            if _rw['vip'] < 1:
+                self.json_response(403, {'error': 'You do not have a VIP Pass to use right now.'}); return
+            if _rw['pool_full']:
+                self.json_response(409, {'error': 'Two VIP rentals are already out. Try your VIP Pass again tomorrow.', 'vip_full': True}); return
         rec = self._new_checkout_rec(data, 'camera', '', camera, out, due)
         extras = data.get('extras') or []
         extra_recs = []
@@ -3284,6 +3438,9 @@ class Handler(BaseHTTPRequestHandler):
                 key = str(key).strip()
                 if key in EQUIPMENT_UNITS:
                     extra_recs.append(self._new_checkout_rec(data, 'equipment', key, '', out, due, rec['id']))
+        if vip:
+            for r_ in [rec] + extra_recs:
+                r_['vip'] = True; r_['vip_pool'] = vip_pool; r_['vip_date'] = time.strftime('%Y-%m-%d')
         with _checkouts_lock:
             items = load_checkouts()
             items.append(rec)
@@ -3387,6 +3544,10 @@ class Handler(BaseHTTPRequestHandler):
             c['returned'] = bool(data.get('returned', True))
             c['returned_date'] = (data.get('returned_date') or
                                   (time.strftime('%Y-%m-%d') if c['returned'] else ''))
+            if c['returned'] and not data.get('returned_date'):
+                c['returned_at'] = _pacific_hm()   # VIP rewards: return time (Pacific) for the end-of-lunch rule
+            elif not c['returned']:
+                c.pop('returned_at', None)
             save_checkouts(items)
         _log_checkout_event(c, 'return' if c.get('returned') else 'reserve', '' if c.get('returned') else 'return undone')
         self.json_response(200, {'ok': True})
@@ -3512,11 +3673,13 @@ class Handler(BaseHTTPRequestHandler):
             if not g:
                 g = {'id': key, 'out': c.get('out', ''), 'due': c.get('due', ''),
                      'approved': bool(c.get('approved', True)), 'request_reason': c.get('request_reason', ''),
-                     'items': [], '_st': []}
+                     'vip': False, 'items': [], '_st': []}
                 groups[key] = g
             g['items'].append({'label': self._reservation_label(c), 'kind': c.get('kind', 'camera'),
                                'unit': (c.get('item') if c.get('kind') == 'equipment' else c.get('camera'))})
             g['_st'].append(status_of(c))
+            if c.get('vip'):
+                g['vip'] = True
         out = []
         for g in groups.values():
             sts = g.pop('_st')
@@ -3526,7 +3689,10 @@ class Handler(BaseHTTPRequestHandler):
         active = [g for g in out if g['status'] != 'returned']
         history = [g for g in out if g['status'] == 'returned'][:12]
         # their own memory card(s) held in the wallet (slot + date + camera only), shown in My Account
-        self.json_response(200, {'active': active, 'history': history, 'held_cards': held_cards_for(sid)})
+        _r = resolve_student(sid)
+        rewards = _vip_rewards(sid, _pool_for_student(_r) if _r.get('found') else '')
+        self.json_response(200, {'active': active, 'history': history, 'held_cards': held_cards_for(sid),
+                                 'rewards': rewards})
 
     def handle_camera_cancel(self):
         """PUBLIC: a student cancels their OWN reservation (the whole group) BEFORE pickup.
@@ -3628,6 +3794,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 for g in gear:
                     new_recs.append(self._new_checkout_rec(base, 'equipment', g, '', out, due))
+            _vsrc = next((c for c in grp if c.get('vip')), None)   # a VIP rental stays VIP (same pass) across an edit
+            if _vsrc:
+                for r_ in new_recs:
+                    r_['vip'] = True; r_['vip_pool'] = _vsrc.get('vip_pool', ''); r_['vip_date'] = _vsrc.get('vip_date', '')
             kept = [c for c in items if c.get('id') not in grp_ids]
             save_checkouts(kept + new_recs)
         self.json_response(200, {'ok': True})

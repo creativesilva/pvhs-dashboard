@@ -1466,10 +1466,16 @@ def _mcp_numeric(args, key):
     return v
 
 def _mcp_page_url(args):
+    """Canvas page slugs can hold characters beyond letters, numbers and dashes
+    (for example "home-page-|-option-1"), so accept any slug exactly as list_pages
+    returns it and percent-encode it for the API path. Encoding with safe='' turns
+    "/", "?" and "#" into literal slug characters, so the path can never leave
+    /api/v1/courses/<id>/pages/<slug>."""
+    from urllib.parse import quote
     u = str(args.get('page_url', '')).strip()
-    if not re.match(r'^[A-Za-z0-9._~-]+$', u):
-        raise ValueError('page_url must be the page url slug (letters, numbers, dashes), from list_pages')
-    return u
+    if not u or len(u) > 255 or u in ('.', '..') or any(ord(ch) < 32 for ch in u):
+        raise ValueError('page_url must be the page url slug exactly as list_pages returns it')
+    return quote(u, safe='')
 
 # --- Tool implementations (each returns (text, is_error)) ---
 

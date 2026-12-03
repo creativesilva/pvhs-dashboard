@@ -782,7 +782,8 @@ def _save_blackouts(data):
 # Store-wide closures (Chris 2026-12-03): no student rentals of ANY equipment, all courses, on these checkout
 # days. Last rental day of fall is Tue Dec 15, 2026 (finals Dec 16-18, then winter break); the store reopens
 # Thu Jan 14, 2027. Folded into the blackout list so the store calendar greys them out automatically.
-STORE_CLOSED_RANGES = [('2026-12-16', '2027-01-13')]
+STORE_CLOSED_RANGES = [('2026-12-16', '2027-01-13'),   # fall finals + winter break
+                       ('2027-06-05', '2027-08-11')]   # spring finals Jun 7-9 + summer (last rental day Fri Jun 4)
 
 def _store_closed(iso):
     iso = str(iso or '')

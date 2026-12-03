@@ -3337,6 +3337,11 @@ class Handler(BaseHTTPRequestHandler):
         due = str(data.get('due', '')).strip()
         out = str(data.get('out', '')).strip() or time.strftime('%Y-%m-%d')
         sid_digits = ''.join(ch for ch in sid if ch.isdigit())
+        # LOCKED (Chris 2026-12-03): a reservation is saved ONLY under a real student number on a roster, for the
+        # teacher console too. A typed name was once saved as a Student ID, so the student showed up twice.
+        if sid.lower() not in (DEMO_TEACHER_ID, DEMO_DA_ID) and (sid != sid_digits or not resolve_student(sid).get('found')):
+            self.json_response(400, {'error': 'That is not a student number on the roster. Enter the student number (numbers only).'})
+            return
         # Reservation lockout (late-return penalty): a locked-out student cannot reserve anything in the store.
         if not is_teacher and _ban_status(sid_digits).get('banned'):
             self.json_response(403, {'error': 'Your reservations are on hold right now. Please see Mr. Silva in class.', 'banned': True, 'ban': _ban_status(sid_digits)})
@@ -3646,6 +3651,10 @@ class Handler(BaseHTTPRequestHandler):
                     c[k] = data[k]
             if 'status' in data:
                 stamp_status(c, c.get('status'))   # normalize pickup/return dates to the new status
+            if 'student_id' in data and str(data['student_id']).strip() != _old_sid and not resolve_student(str(data['student_id']).strip()).get('found'):
+                c['student_id'] = _old_sid   # never relink to a number that is not on a roster
+                self.json_response(400, {'error': 'That is not a student number on the roster.'})
+                return
             if 'student_id' in data and (str(data['student_id']).strip() != _old_sid or not c.get('student_name')):
                 c['student_id'] = str(data['student_id']).strip()
                 r = resolve_student(c['student_id'])

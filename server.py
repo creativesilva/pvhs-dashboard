@@ -2549,6 +2549,17 @@ class Handler(BaseHTTPRequestHandler):
         for _c in items:
             if not _c.get('teacher') and _c.get('student_id'):
                 _c['teacher'] = resolve_student(str(_c['student_id']).strip()).get('teacher', '')
+            # A record relinked to a real student number but saved without the roster info (the pre-fix relink
+            # bug, 2026-12-03): fill name, period, course, and contacts on the served copy from the roster.
+            if not _c.get('student_name') and _c.get('student_id'):
+                _r = resolve_student(str(_c['student_id']).strip())
+                if _r.get('found'):
+                    for _k in ('name', 'period', 'course', 'student_cell', 'parent_guardian', 'parent_cell'):
+                        _dst = 'student_name' if _k == 'name' else _k
+                        if not _c.get(_dst):
+                            _c[_dst] = _r.get(_k, '')
+                    if _c.get('flag') == 'unknown student id':
+                        _c['flag'] = ''
         # Enrich each held card with the student's contact + period + teacher (authed feed only) so
         # the console can show who to reach out to about an un-offloaded card.
         cards = {}
@@ -3626,6 +3637,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif _ncam and self._camera_busy(_ncam, _nout, _ndue, _grp):
                     self.json_response(409, {'error': (_ncam or 'That camera') + ' is already booked for part of those dates. Pick another camera or a shorter return.'})
                     return
+            _old_sid = str(c.get('student_id', '')).strip()   # captured BEFORE the copy below, so a relink re-reads the roster
             for k in ('camera', 'out', 'due', 'status', 'picked_up_date', 'returned', 'returned_date',
                       'student_name', 'student_id', 'period', 'course',
                       'student_cell', 'parent_guardian', 'parent_cell', 'flag',
@@ -3634,12 +3646,13 @@ class Handler(BaseHTTPRequestHandler):
                     c[k] = data[k]
             if 'status' in data:
                 stamp_status(c, c.get('status'))   # normalize pickup/return dates to the new status
-            if 'student_id' in data and str(data['student_id']).strip() != c.get('student_id'):
+            if 'student_id' in data and (str(data['student_id']).strip() != _old_sid or not c.get('student_name')):
                 c['student_id'] = str(data['student_id']).strip()
                 r = resolve_student(c['student_id'])
                 c['student_name'] = r['name']
                 c['period'] = r['period']
                 c['course'] = r['course']
+                c['teacher'] = r.get('teacher', '') or c.get('teacher', '')
                 c['student_cell'] = r['student_cell']
                 c['parent_guardian'] = r['parent_guardian']
                 c['parent_cell'] = r['parent_cell']

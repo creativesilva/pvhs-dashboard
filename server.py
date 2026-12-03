@@ -401,7 +401,7 @@ def _log_checkout_event(c, action, detail=''):
 #   * 25 points for every rental returned ON TIME (by the end of lunch on the due day). A late return earns 0.
 #   * One VIP Pass every 250 lifetime points (250, 500, 750, ...). Levels never reset.
 #   * A student can hold at most 3 passes. Passes earned while holding 3 are not banked.
-#   * Unused passes expire at the end of each semester (PVHS calendar: Dec 18, 2026 and Jun 9, 2027).
+#   * Unused passes expire after the last regular school day of the semester (Dec 15, 2026 and Jun 4, 2027).
 #   * One pass per rental: it adds one extra school day to a camera-kit rental, with no teacher request.
 #   * At most 2 VIP rentals out at once per teacher pool. Camera kits only.
 VIP_POINTS_PER_RENTAL = 25
@@ -425,10 +425,10 @@ def _pacific_hm():
         t = time.gmtime(time.time() - 8 * 3600)
         return time.strftime('%H:%M', t)
 
-# Last day of each semester, from the PVHS school calendar (pvhs_tools/schedule-data.js: Sem 1 Aug 13 to
-# Dec 18, 2026 (finals Dec 16-18); Sem 2 Jan 14 to Jun 9, 2027). Unused passes expire the day after. Add next
+# Passes expire after the last REGULAR school day of each semester, before finals (PVHS calendar,
+# pvhs_tools/schedule-data.js: fall finals Dec 16-18, 2026; spring finals Jun 7-9, 2027). Unused passes expire the day after. Add next
 # year's two dates when the district publishes them; until then the Jan 1 / Jul 1 fallback keeps working.
-VIP_SEMESTER_ENDS = ['2026-12-18', '2027-06-09']
+VIP_SEMESTER_ENDS = ['2026-12-15', '2027-06-04']   # last REGULAR school day before finals (Chris 2026-12-03: no rentals during finals)
 
 def _vip_term(day):
     """(start, end) of the semester that contains `day` (YYYY-MM-DD). Break days belong to the NEXT semester,
@@ -779,11 +779,29 @@ def _save_blackouts(data):
         json.dump(data, f)
     os.replace(tmp, BLACKOUTS_PATH)
 
+# Store-wide closures (Chris 2026-12-03): no student rentals of ANY equipment, all courses, on these checkout
+# days. Last rental day of fall is Tue Dec 15, 2026 (finals Dec 16-18, then winter break); the store reopens
+# Thu Jan 14, 2027. Folded into the blackout list so the store calendar greys them out automatically.
+STORE_CLOSED_RANGES = [('2026-12-16', '2027-01-13')]
+
+def _store_closed(iso):
+    iso = str(iso or '')
+    return any(a <= iso <= b for a, b in STORE_CLOSED_RANGES)
+
+def _store_closed_dates():
+    import datetime
+    out = []
+    for a, b in STORE_CLOSED_RANGES:
+        d = datetime.date.fromisoformat(a); e = datetime.date.fromisoformat(b)
+        while d <= e:
+            out.append(d.isoformat()); d += datetime.timedelta(days=1)
+    return out
+
 def _blackout_list():
-    return sorted(_load_blackouts().keys())
+    return sorted(set(_load_blackouts().keys()) | set(_store_closed_dates()))
 
 def _is_blackout(iso):
-    return str(iso or '') in _load_blackouts()
+    return str(iso or '') in _load_blackouts() or _store_closed(iso)
 
 # Attendance (Mr. Silva's roll-taker): per period + date A/T/L marks, kept all semester. Keyed by
 # {date: {period: {student_id: 'A'|'T'|'L'}}}. Unmarked = Present. Additive + isolated like blackouts;

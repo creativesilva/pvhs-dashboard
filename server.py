@@ -422,7 +422,89 @@ VIP_POOLS = ('silva', 'garcia')
 # "they earn the points as long as they get it in before the end of lunch"). Internal rule, never shown to
 # students. 13:05 covers the latest regular lunch bell. Records from before this rule have no return time
 # and are judged by the date alone.
-VIP_ON_TIME_BY = '13:05'
+VIP_ON_TIME_BY = '13:05'   # fallback only; the real cutoff is that day's lunch bell (vip_on_time_by)
+
+# ---- Live PVHS bell schedule (Chris 2026-12-04: points must follow the real day: Mondays, minimum
+# days, rally days, finals). Single source of truth = the shared schedule-data.js the store and
+# countdown use. Fetched at start and every 6 hours; if it ever cannot be read, fall back to the
+# built-in regular (lunch ends 13:05) and Monday (12:25) bells so points never stall.
+SCHED_URL = os.environ.get('SCHED_URL', 'https://creativesilva.github.io/pvhs_tools/schedule-data.js')
+_sched = {'schedules': {}, 'minimum': set(), 'finals': {}, 'special': {}, 'staff': set(), 'at': 0.0}
+_sched_lock = threading.Lock()
+_SCHED_FALLBACK_LUNCH = {'regular': '13:05', 'monday': '12:25'}
+
+def _parse_schedule_js(js):
+    import re as _re
+    js = _re.sub(r'(?m)^\s*//.*$', '', js)                 # whole-line comments
+    js = _re.sub(r'(?<![:"\w])//[^\n]*', '', js)            # trailing comments (not URLs)
+    def block(name, opener, closer):
+        i = js.find(name)
+        if i < 0:
+            return ''
+        j = js.find(opener, i)
+        k = js.find(closer, j)
+        return js[j:k] if j >= 0 and k > j else ''
+    out = {'schedules': {}, 'minimum': set(), 'finals': {}, 'special': {}, 'staff': set()}
+    sb = block('const schedules', '{', '\n};')
+    for m in _re.finditer(r'(\w+)\s*:\s*\[(.*?)\]', sb, _re.S):
+        rows = _re.findall(r'l:"([^"]*)"\s*,\s*s:"(\d\d:\d\d)"\s*,\s*e:"(\d\d:\d\d)"', m.group(2))
+        if rows:
+            out['schedules'][m.group(1)] = [{'l': l, 's': a_, 'e': e} for l, a_, e in rows]
+    out['minimum'] = set(_re.findall(r'"(\d{4}-\d\d-\d\d)"', block('const minimumDays', '[', ']')))
+    out['staff'] = set(_re.findall(r'"(\d{4}-\d\d-\d\d)"', block('const staffOnlyDays', '[', ']')))
+    out['finals'] = dict(_re.findall(r'"(\d{4}-\d\d-\d\d)"\s*:\s*"(\w+)"', block('const finalsMap', '{', '};')))
+    out['special'] = dict(_re.findall(r'"(\d{4}-\d\d-\d\d)"\s*:\s*\{\s*key\s*:\s*"(\w+)"', block('const specialDayMap', '{', '};')))
+    return out
+
+def _refresh_schedule(force=False):
+    if not force and time.time() - _sched['at'] < 6 * 3600:
+        return
+    try:
+        import urllib.request
+        with urllib.request.urlopen(SCHED_URL, timeout=10) as r:
+            parsed = _parse_schedule_js(r.read().decode('utf-8', 'replace'))
+        if parsed['schedules'].get('regular') and parsed['schedules'].get('monday'):
+            with _sched_lock:
+                _sched.update(parsed); _sched['at'] = time.time()
+            print(f"[schedule] loaded {len(parsed['schedules'])} bell schedules, {len(parsed['minimum'])} minimum days")
+            return
+        print('[schedule] parse found no regular/monday schedule; keeping previous')
+    except Exception as e:
+        print(f'[schedule] fetch failed ({e}); keeping previous / fallback')
+    with _sched_lock:
+        _sched['at'] = time.time() - 5 * 3600   # retry in about an hour
+
+def bell_schedule(day):
+    """Bell blocks for an ISO date, mirroring getScheduleBlocks() in schedule-data.js."""
+    _refresh_schedule()
+    S = _sched['schedules']
+    if day in _sched['finals'] and _sched['finals'][day] in S:
+        return S[_sched['finals'][day]]
+    if day in _sched['special'] and _sched['special'][day] in S:
+        return S[_sched['special'][day]]
+    if day in _sched['staff']:
+        return S.get('regular', [])
+    if day in _sched['minimum'] and 'minimum' in S:
+        return S['minimum']
+    try:
+        import datetime as _dt
+        monday = _dt.date.fromisoformat(day).weekday() == 0
+    except Exception:
+        monday = False
+    return S.get('monday' if monday else 'regular', [])
+
+def vip_on_time_by(day):
+    """On-time cutoff (HH:MM) for a return on its due day = the end of that day's LUNCH bell."""
+    for b in bell_schedule(day):
+        if 'LUNCH' in str(b.get('l', '')).upper():
+            return b['e']
+    try:
+        import datetime as _dt
+        if _dt.date.fromisoformat(day).weekday() == 0:
+            return _SCHED_FALLBACK_LUNCH['monday']
+    except Exception:
+        pass
+    return _SCHED_FALLBACK_LUNCH['regular']
 
 def _pacific_hm():
     """Current Pacific wall-clock time as HH:MM (the server itself may run on UTC)."""
@@ -542,7 +624,7 @@ def _vip_rewards(sid, pool='', items=None):
             rd = max(str(c.get('returned_date') or '') for c in grp) or str(anchor.get('due', ''))
             due_d = str(anchor.get('due', ''))
             ra = str(anchor.get('returned_at') or '')
-            if (rd and due_d and rd > due_d) or (rd == due_d and ra and ra > VIP_ON_TIME_BY):
+            if (rd and due_d and rd > due_d) or (rd == due_d and ra and ra > vip_on_time_by(due_d)):
                 late += 1
             else:
                 on_time += 1
@@ -2323,6 +2405,7 @@ class Handler(BaseHTTPRequestHandler):
             'canvas_ok': _cok,                        # token actually WORKS (live Canvas call succeeded)
             'canvas_api_status': _cst,                # Canvas HTTP status (401 => expired/revoked token)
             'missing_limit': MISSING_LIMIT,
+            'bell_schedules': len(_sched['schedules']),   # >0 = live PVHS bell schedule loaded (points cutoffs)
         })
 
     # -- Roster data (authenticated) ----------------------------------------
@@ -4799,6 +4882,8 @@ class Handler(BaseHTTPRequestHandler):
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
+
+threading.Thread(target=lambda: _refresh_schedule(force=True), daemon=True).start()   # load bells at boot
 
 if __name__ == '__main__':
     print(f'PVHS Dashboard Server v2.0 on port {PORT}')

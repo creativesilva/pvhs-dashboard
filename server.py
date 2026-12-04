@@ -3509,10 +3509,10 @@ class Handler(BaseHTTPRequestHandler):
         by_sid = {}
         for x in studs:
             by_sid.setdefault(str(x.get('student_id', '')).strip(), []).append(x)
-        templates = {}
+        templates = {}   # COPIES, so fixing one student's period mid-run can never change what a later clone inherits
         for x in studs:
-            templates.setdefault((nper(x.get('period')), ncrs(x.get('course'))), x)
-            templates.setdefault((nper(x.get('period')), ''), x)
+            templates.setdefault((nper(x.get('period')), ncrs(x.get('course'))), dict(x))
+            templates.setdefault((nper(x.get('period')), ''), dict(x))
         personal = {'student_id', 'first_name', 'last_name', 'preferred_name', 'call_name', 'Seat',
                     'Student Cell', 'student_cell', 'Parent Guardian', 'parent_guardian',
                     'Parent Cell', 'parent_cell', 'email', 'Email', 'grade', 'Grade'}
@@ -3550,6 +3550,7 @@ class Handler(BaseHTTPRequestHandler):
                 r.update({'student_id': sid, 'first_name': str(inc.get('first_name') or '').strip(),
                           'last_name': str(inc.get('last_name') or '').strip(), 'Seat': seat})
                 if crs: r['course'] = crs
+                if nper(r.get('period')) != per: r['period'] = per
                 studs.append(r); by_sid[sid] = [r]; rep['added'] += 1
         if incoming:
             periods = {nper(i.get('period')) for i in incoming}

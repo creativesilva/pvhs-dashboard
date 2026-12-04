@@ -3517,8 +3517,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         incoming = [x for x in (body.get('students') or []) if isinstance(x, dict)]
         apply_ = bool(body.get('apply')); drop = bool(body.get('drop_missing'))
+        # target 'garcia' syncs Mrs. Garcia's camera-only roster (her rostered students can rent and get
+        # store photos); default is Mr. Silva's own roster.
+        target = str(body.get('target') or 'silva').strip().lower()
+        if target not in ('silva', 'garcia'):
+            self.json_response(400, {'error': 'unknown target'}); return
+        rpath = GARCIA_PATH if target == 'garcia' else ROSTER_PATH
         try:
-            with open(ROSTER_PATH) as f:
+            with open(rpath) as f:
                 data = json.load(f)
         except Exception:
             self.json_response(500, {'error': 'Roster file not readable'}); return
@@ -3585,12 +3591,18 @@ class Handler(BaseHTTPRequestHandler):
         if apply_ and incoming:
             try:
                 ts = time.strftime('%Y%m%d-%H%M%S')
-                shutil.copyfile(ROSTER_PATH, ROSTER_PATH.replace('.json', '.bak-' + ts + '.json'))
+                shutil.copyfile(rpath, rpath.replace('.json', '.bak-' + ts + '.json'))
             except Exception:
                 self.json_response(500, {'error': 'Backup failed, nothing changed'}); return
             data['students'] = studs
-            with open(ROSTER_PATH, 'w') as f:
-                json.dump(data, f)
+            if target == 'garcia':
+                with _garcia_lock:
+                    with open(rpath, 'w') as f:
+                        json.dump(data, f)
+                    _load_garcia()
+            else:
+                with open(rpath, 'w') as f:
+                    json.dump(data, f)
             _silva_ids_cache['ids'] = None
         rep['applied'] = bool(apply_ and incoming)
         self.json_response(200, rep)

@@ -26,6 +26,15 @@ import zipfile
 import shutil
 import tempfile
 
+# Server clock in Pacific time (Chris 2026-12-04 audit): Render runs in UTC, so after 4 PM Pacific every
+# time.strftime('%Y-%m-%d') said TOMORROW, stamping a return marked at 4:30 PM as returned the next day (late)
+# and a pickup as the next day. The POSIX rule needs no zoneinfo files. Explicit gmtime() stamps stay UTC.
+os.environ['TZ'] = 'PST8PDT,M3.2.0,M11.1.0'
+try:
+    time.tzset()
+except Exception:
+    pass
+
 sys.stdout.reconfigure(line_buffering=True)
 
 PORT         = int(os.environ.get('PORT', 8080))
@@ -468,6 +477,50 @@ def _vip_out_count(pool, items=None):
             n += 1
     return n
 
+# ===== Wait list + no-shows (Chris 2026-12-04) =====
+# A student can join the camera wait list for a day when every camera kit is booked. When a reserved camera
+# is "Not picked up", the teacher can hand it to the next student in line (the new reservation is flagged
+# `notify` so its tile pulses red until the teacher texts the student), or return it to stock. Either way the
+# no-show student loses NOSHOW_POINTS reward points, logged in camera_noshows.json (kept apart from
+# checkouts so the penalty survives the reservation being removed).
+NOSHOW_POINTS = 15
+WAITLIST_PATH = os.path.join(_data_dir(), 'camera_waitlist.json')
+NOSHOWS_PATH = os.path.join(_data_dir(), 'camera_noshows.json')
+_waitlist_lock = threading.Lock()
+
+def _load_json_list(path):
+    try:
+        with open(path) as f:
+            v = json.load(f)
+        return v if isinstance(v, list) else []
+    except Exception:
+        return []
+
+def _save_json_list(path, items):
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(items, f)
+    os.replace(tmp, path)
+
+def _waitlist_active(day=None, pool=None):
+    """Students still waiting, oldest first. Entries for past days drop off on their own."""
+    today = time.strftime('%Y-%m-%d')
+    out = []
+    for w in _load_json_list(WAITLIST_PATH):
+        if w.get('status') != 'waiting' or str(w.get('date', '')) < today:
+            continue
+        if day and w.get('date') != day:
+            continue
+        if pool and w.get('pool') != pool:
+            continue
+        out.append(w)
+    out.sort(key=lambda w: (w.get('date', ''), w.get('created', '')))
+    return out
+
+def _noshows_for(sid):
+    sid = str(sid or '').strip()
+    return [n for n in _load_json_list(NOSHOWS_PATH) if str(n.get('student_id', '')).strip() == sid]
+
 def _vip_rewards(sid, pool='', items=None):
     """Points, VIP balance, and progress for one student. Pure read; safe to call on every page load.
     Pass `items` (the loaded checkouts) when scoring many students at once."""
@@ -494,18 +547,25 @@ def _vip_rewards(sid, pool='', items=None):
             else:
                 on_time += 1
                 returns.append(rd or today)
-    pts = 0
-    for rd in sorted(returns):
-        before = pts // VIP_POINTS_PER_PASS
-        pts += VIP_POINTS_PER_RENTAL
-        if pts // VIP_POINTS_PER_PASS > before and rd >= term:
-            earned.append((rd, 1))
+    # +25 per on-time return, minus NOSHOW_POINTS per no-show, in date order. A pass is earned the FIRST time
+    # points reach each new 250 mark, so dropping below and climbing back never earns the same pass twice.
+    events = [(rd, VIP_POINTS_PER_RENTAL) for rd in returns]
+    noshows = _noshows_for(sid)
+    events += [(str(n.get('date', '')) or today, -NOSHOW_POINTS) for n in noshows]
+    pts = 0; best = 0
+    for rd, delta in sorted(events, key=lambda e: (e[0], -e[1])):
+        pts = max(0, pts + delta)
+        if pts // VIP_POINTS_PER_PASS > best:
+            best = pts // VIP_POINTS_PER_PASS
+            if rd >= term:
+                earned.append((rd, 1))
     held = 0
     for _d, delta in sorted(earned + uses, key=lambda e: (e[0], e[1])):   # same day: use before earn
         held = min(VIP_MAX_HELD, held + delta) if delta > 0 else max(0, held + delta)
     pool = pool or ''
     out_now = _vip_out_count(pool, items) if pool else 0
-    return {'points': pts, 'on_time': on_time, 'late': late, 'vip': held, 'vip_max': VIP_MAX_HELD,
+    return {'points': pts, 'on_time': on_time, 'late': late, 'no_shows': len(noshows), 'noshow_points': NOSHOW_POINTS,
+            'vip': held, 'vip_max': VIP_MAX_HELD,
             'to_next': VIP_POINTS_PER_PASS - (pts % VIP_POINTS_PER_PASS), 'per_pass': VIP_POINTS_PER_PASS,
             'per_rental': VIP_POINTS_PER_RENTAL, 'term_start': term, 'expires': term_end,
             'eligible': pool in VIP_POOLS, 'pool_full': out_now >= VIP_MAX_OUT_PER_POOL}
@@ -525,10 +585,11 @@ def _vip_board(items):
         if pool not in VIP_POOLS:
             continue
         rw = _vip_rewards(sid, pool, items)
-        if rw['points'] <= 0 and rw['vip'] <= 0:
+        if rw['points'] <= 0 and rw['vip'] <= 0 and not rw.get('no_shows'):
             continue
         board.append({'student_id': sid, 'name': r.get('name', ''), 'period': r.get('period', ''), 'pool': pool,
-                      'points': rw['points'], 'vip': rw['vip'], 'on_time': rw['on_time'], 'late': rw['late']})
+                      'points': rw['points'], 'vip': rw['vip'], 'on_time': rw['on_time'], 'late': rw['late'],
+                      'no_shows': rw.get('no_shows', 0)})
     board.sort(key=lambda b: (-b['vip'], -b['points'], b['name']))
     return board
 
@@ -868,6 +929,24 @@ def _single_camera_group(items, sid, out, due):
             and status_of(c) != 'returned']
     return str(cams[0].get('id', '')) if len(cams) == 1 else ''
 
+def _same_day_lead(items, sid, out, due, approved=True):
+    """The record a NEW same-day item should join so a student's separate same-day reservations show as ONE
+    reservation (Chris 2026-12-03, the Julio Marquez case). Their single camera wins; with no camera, the
+    oldest ungrouped gear record for the same dates. Only joins a reservation in the same approval state, so
+    a pending request never folds into an approved booking. Returns the lead record or None."""
+    sid = str(sid).strip(); out = str(out); due = str(due)
+    same = [c for c in items if str(c.get('student_id', '')).strip() == sid
+            and str(c.get('out', '')) == out and str(c.get('due', '')) == due
+            and status_of(c) != 'returned' and bool(c.get('approved', True)) == bool(approved)]
+    cams = [c for c in same if c.get('kind') != 'equipment']
+    if len(cams) == 1:
+        return cams[0]
+    if cams:
+        return None
+    gear = [c for c in same if c.get('kind') == 'equipment' and not str(c.get('group', '')).strip()]
+    gear.sort(key=lambda c: str(c.get('created', '')) or str(c.get('id', '')))
+    return gear[0] if gear else None
+
 def repair_orphan_gear_links():
     """One-time heal (runs on startup, idempotent): link any orphaned gear (kind=equipment, no group, not
     returned) to its same-student, same-dates single camera, so it folds into that kit instead of floating
@@ -880,6 +959,13 @@ def repair_orphan_gear_links():
             if c.get('kind') != 'equipment' or str(c.get('group', '')).strip() or status_of(c) == 'returned':
                 continue
             gid = _single_camera_group(items, c.get('student_id', ''), c.get('out', ''), c.get('due', ''))
+            if not gid:
+                # No camera: same-day gear-only bookings join the student's first same-day gear record
+                # (Chris 2026-12-03), so separate same-day reservations become ONE.
+                lead = _same_day_lead(items, c.get('student_id', ''), c.get('out', ''), c.get('due', ''),
+                                      approved=bool(c.get('approved', True)))
+                if lead and lead.get('id') != c.get('id'):
+                    gid = str(lead.get('id', ''))
             if gid:
                 c['group'] = gid
                 n += 1
@@ -1126,9 +1212,21 @@ def resolve_student(student_id):
         return _demo_da_result()
     if sid == DEMO_ARIELLA_ID:
         return _demo_ariella_result()
-    for s in _camera_students():
-        if str(s.get('student_id', '')).strip() == sid:
-            return _student_result(s)
+    # Mr. Silva's OWN roster record wins for period, course, and teacher (his classes are the source of
+    # truth: Chris 2026-12-03 roster audit). A student who is ALSO on Garcia's or Mankin's list is
+    # dual-enrolled: they keep his class info and get every pool they belong to.
+    own = [s for s in _roster_students() if isinstance(s, dict)
+           and str(s.get('student_id', '')).strip() == sid and (_is_photo(s) or _is_silva_da(s))]
+    ext = [s for s in (list(_GARCIA_STUDENTS) + list(_MANKIN_STUDENTS))
+           if isinstance(s, dict) and str(s.get('student_id', '')).strip() == sid]
+    if own or ext:
+        res = _student_result((own or ext)[0])
+        if own and ext:
+            pools = {_pool_for_student(_student_result(x)) for x in (own[:1] + ext)}
+            pools |= set(res.get('pools') or [])
+            res['pools'] = sorted(pools)
+            res['dual'] = True
+        return res
     return {'found': False, 'name': '', 'first': '', 'last': '', 'period': '', 'course': '',
             'teacher': '', 'student_cell': '', 'parent_guardian': '', 'parent_cell': ''}
 
@@ -2018,6 +2116,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/camera/my_reservations':
             self.handle_camera_my_reservations()  # PUBLIC: a student's own reservations (grouped), for My Account
             return
+        if path == '/api/camera/waitlist':
+            self.handle_camera_waitlist()         # PUBLIC: a student joins / leaves / checks the camera wait list
+            return
         if path == '/api/camera/cancel':
             self.handle_camera_cancel()        # PUBLIC: a student cancels their own reservation before pickup
             return
@@ -2025,13 +2126,19 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_camera_modify()        # PUBLIC: a student edits their own reservation (dates/items) before pickup
             return
         # Camera management: full login OR the shared camera password (scoped to cameras only)
-        if path in ('/api/camera/return', '/api/camera/status', '/api/camera/update', '/api/camera/delete', '/api/camera/asset', '/api/camera/garcia_roster', '/api/camera/mankin_roster', '/api/camera/card_hold', '/api/camera/card_return', '/api/camera/student_override', '/api/camera/student_ban', '/api/camera/blackout', '/api/camera/cancel_resv', '/api/camera/seatmap', '/api/camera/photowalk', '/api/camera/attendance', '/api/camera/headshot_upload'):
+        if path in ('/api/camera/return', '/api/camera/status', '/api/camera/update', '/api/camera/delete', '/api/camera/asset', '/api/camera/garcia_roster', '/api/camera/mankin_roster', '/api/camera/card_hold', '/api/camera/card_return', '/api/camera/student_override', '/api/camera/student_ban', '/api/camera/blackout', '/api/camera/cancel_resv', '/api/camera/seatmap', '/api/camera/photowalk', '/api/camera/attendance', '/api/camera/headshot_upload', '/api/camera/roster_sync', '/api/camera/noshow', '/api/camera/notified', '/api/camera/waitlist_remove', '/api/camera/waitlist_give', '/api/camera/reconcile'):
             if not self.require_camera_auth():
                 return
             if path == '/api/camera/seatmap':  self.handle_camera_seatmap();  return
             if path == '/api/camera/photowalk': self.handle_camera_photowalk(); return
             if path == '/api/camera/attendance': self.handle_camera_attendance(); return
             if path == '/api/camera/headshot_upload': self.handle_camera_headshot_upload(); return
+            if path == '/api/camera/roster_sync': self.handle_camera_roster_sync(); return
+            if path == '/api/camera/noshow': self.handle_camera_noshow(); return
+            if path == '/api/camera/notified': self.handle_camera_notified(); return
+            if path == '/api/camera/waitlist_remove': self.handle_camera_waitlist_remove(); return
+            if path == '/api/camera/waitlist_give': self.handle_camera_waitlist_give(); return
+            if path == '/api/camera/reconcile': self.handle_camera_reconcile(); return
             if path == '/api/camera/return':   self.handle_camera_return()   # mark returned
             elif path == '/api/camera/status': self.handle_camera_status()   # reserved -> out -> returned
             elif path == '/api/camera/update': self.handle_camera_update()   # edit a checkout
@@ -2615,6 +2722,7 @@ class Handler(BaseHTTPRequestHandler):
                                  'p2_grants': [sid for sid, ov in _ROSTER_OVERRIDES.items() if ov.get('p2')],
                                  'bans': {sid: _ban_status(sid) for sid, ov in _ROSTER_OVERRIDES.items() if ov.get('ban_until')},
                                  'equipment': equip, 'equipment_oos': equip_oos,
+                                 'waitlist': _waitlist_active(),   # teacher-only, like vip_board
                                  'vip_board': _vip_board(items),   # teacher-only (this feed requires the camera key); NEVER add to the public calendar
                                  'equipment_units': EQUIPMENT_UNITS, 'equipment_types': EQUIPMENT_TYPE_LABELS})
 
@@ -3107,6 +3215,302 @@ class Handler(BaseHTTPRequestHandler):
         """AUTHED (camera key). Seat -> student per period for the Photo Walk Log. Server-side only."""
         self.json_response(200, {'periods': _photowalk_seatmap()})
 
+    def handle_camera_waitlist(self):
+        """PUBLIC (rate limited). {student_id, action: join|leave|status, date}. A student on a roster joins the
+        camera wait list for one school day (one spot per student per day). Returns their place in line."""
+        if not _rate_ok(self._client_ip()):
+            self.json_response(429, {'error': 'Too many tries, slow down.'}); return
+        data = self._read_json_body()
+        if data is None:
+            return
+        sid = ''.join(ch for ch in str(data.get('student_id', '')) if ch.isdigit())
+        action = str(data.get('action', 'status'))
+        day = str(data.get('date', ''))[:10]
+        r = resolve_student(sid) if sid else {'found': False}
+        if not r.get('found'):
+            self.json_response(400, {'error': 'That is not a student number on the roster.'}); return
+        pool = _pool_for_student(r)
+        today = time.strftime('%Y-%m-%d')
+        with _waitlist_lock:
+            wl = _load_json_list(WAITLIST_PATH)
+            mine = [w for w in wl if str(w.get('student_id')) == sid and w.get('status') == 'waiting'
+                    and str(w.get('date', '')) >= today]
+            if action == 'join':
+                if not re.match(r'^\d{4}-\d{2}-\d{2}$', day) or day < today or _is_blackout(day):
+                    self.json_response(400, {'error': 'Pick a school day that is open.'}); return
+                if any(str(c.get('student_id', '')).strip() == sid and c.get('kind') != 'equipment'
+                       and status_of(c) != 'returned' and str(c.get('out', '')) <= day <= str(c.get('due') or c.get('out', ''))
+                       for c in load_checkouts()):
+                    self.json_response(400, {'error': 'You already have a camera that day.'}); return
+                if any(w.get('date') == day for w in mine):
+                    pass   # already in line for that day: just report the spot
+                else:
+                    wl.append({'id': 'wl_' + str(int(time.time() * 1000)), 'student_id': sid,
+                               'student_name': r.get('name', ''), 'period': r.get('period', ''),
+                               'pool': pool, 'date': day, 'status': 'waiting',
+                               'created': time.strftime('%Y-%m-%dT%H:%M:%S')})
+                    _save_json_list(WAITLIST_PATH, wl)
+            elif action == 'leave':
+                for w in wl:
+                    if str(w.get('student_id')) == sid and w.get('date') == day and w.get('status') == 'waiting':
+                        w['status'] = 'left'
+                _save_json_list(WAITLIST_PATH, wl)
+        spots = []
+        for w in _waitlist_active():
+            if str(w.get('student_id')) == sid:
+                line = [x for x in _waitlist_active(w['date'], w.get('pool'))]
+                place = next((i + 1 for i, x in enumerate(line) if x.get('id') == w.get('id')), 0)
+                spots.append({'date': w['date'], 'place': place})
+        self.json_response(200, {'ok': True, 'waitlist': spots})
+
+    def handle_camera_noshow(self):
+        """AUTHED. {id: any record of the reservation, give_to: wait-list entry id or ''}. The student did not
+        pick up: every still-reserved piece of that reservation is removed, the student loses NOSHOW_POINTS,
+        and the camera either goes to the wait-list student (a new reservation flagged notify) or back to stock."""
+        data = self._read_json_body()
+        if data is None:
+            return
+        rid = str(data.get('id', '')); give = str(data.get('give_to', ''))
+        with _checkouts_lock:
+            items = load_checkouts()
+            base = next((c for c in items if c.get('id') == rid), None)
+            if not base:
+                self.json_response(404, {'error': 'Reservation not found.'}); return
+            sid0 = str(base.get('student_id', '')).strip()
+            key = (sid0, str(base.get('out', '')), str(base.get('due', '')))
+            gid = base.get('group') or base.get('id')
+            grp = [c for c in items if status_of(c) == 'reserved' and (
+                c.get('id') == gid or c.get('group') == gid or
+                (str(c.get('student_id', '')).strip(), str(c.get('out', '')), str(c.get('due', ''))) == key)]
+            if not grp:
+                self.json_response(400, {'error': 'Nothing left to cancel. It was already picked up.'}); return
+            cam = next((c for c in grp if c.get('kind') != 'equipment'), None)
+            new_rec = None
+            if give:
+                with _waitlist_lock:
+                    wl = _load_json_list(WAITLIST_PATH)
+                    w = next((x for x in wl if x.get('id') == give and x.get('status') == 'waiting'), None)
+                    if not w or not cam:
+                        self.json_response(400, {'error': 'That wait-list spot is no longer open.'}); return
+                    r = resolve_student(w.get('student_id', ''))
+                    new_rec = dict(cam)
+                    for k in ('vip', 'vip_pool', 'vip_date', 'bag', 'request_reason', 'returned_at', 'pickup_label',
+                              'pickup_time', 'return_label', 'return_time', 'note'):
+                        new_rec.pop(k, None)
+                    day = w.get('date') or cam.get('out')
+                    new_rec.update({'id': 'ck_' + str(int(time.time() * 1000)) + '_wl', 'group': '',
+                                    'student_id': str(w.get('student_id')), 'student_name': r.get('name', w.get('student_name', '')),
+                                    'period': r.get('period', ''), 'course': r.get('course', ''), 'teacher': r.get('teacher', ''),
+                                    'student_cell': r.get('student_cell', ''), 'parent_guardian': r.get('parent_guardian', ''),
+                                    'parent_cell': r.get('parent_cell', ''), 'out': day,
+                                    'due': cam.get('due') if str(cam.get('due', '')) >= day else day,
+                                    'status': 'reserved', 'picked_up_date': '', 'returned': False, 'returned_date': '',
+                                    'approved': True, 'from_waitlist': True, 'notify': True,
+                                    'created': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})
+                    w['status'] = 'filled'; w['filled_id'] = new_rec['id']
+                    _save_json_list(WAITLIST_PATH, wl)
+            ids = {c.get('id') for c in grp}
+            items = [c for c in items if c.get('id') not in ids]
+            if new_rec:
+                items.append(new_rec)
+            save_checkouts(items)
+        ns = _load_json_list(NOSHOWS_PATH)
+        ns.append({'student_id': sid0, 'date': time.strftime('%Y-%m-%d'), 'out': base.get('out', ''),
+                   'camera': (cam or base).get('camera') or (cam or base).get('item', ''),
+                   'given_to': new_rec['student_id'] if new_rec else '', 'ts': time.strftime('%Y-%m-%dT%H:%M:%S')})
+        _save_json_list(NOSHOWS_PATH, ns)
+        for c in grp:
+            _log_checkout_event(c, 'noshow')
+        self.json_response(200, {'ok': True, 'removed': len(grp), 'new_id': new_rec['id'] if new_rec else '',
+                                 'points_lost': NOSHOW_POINTS})
+
+    def handle_camera_notified(self):
+        """AUTHED. {id}: the teacher has texted the wait-list student, so the tile stops pulsing."""
+        data = self._read_json_body()
+        if data is None:
+            return
+        rid = str(data.get('id', ''))
+        with _checkouts_lock:
+            items = load_checkouts()
+            for c in items:
+                if c.get('id') == rid:
+                    c['notify'] = False; c['notified_at'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+            save_checkouts(items)
+        self.json_response(200, {'ok': True})
+
+    def handle_camera_reconcile(self):
+        """AUTHED (Chris 2026-12-04, the Reconcile tab). Settle records left from an earlier day.
+        {ids: [...], action}:
+          returned     : it is back on the cart, so check it in. Dated the due day and counted on time
+                         (the student is not charged for a check-in we forgot to tap).
+          with_student : not on the cart, so the student has it. Past due: confirmed overdue (moves to Overdue).
+          picked_up    : never tapped as picked up, but the student has it: out since its pickup day,
+                         and confirmed overdue too if it is already past due."""
+        data = self._read_json_body()
+        if data is None:
+            return
+        ids = [str(x) for x in (data.get('ids') or []) if x]
+        action = str(data.get('action', ''))
+        if action not in ('returned', 'with_student', 'picked_up') or not ids:
+            self.json_response(400, {'error': 'Bad reconcile request.'}); return
+        today = time.strftime('%Y-%m-%d'); n = 0
+        with _checkouts_lock:
+            items = load_checkouts()
+            for c in items:
+                if c.get('id') not in ids or status_of(c) == 'returned':
+                    continue
+                if action == 'returned':
+                    due = str(c.get('due') or c.get('out') or today)
+                    if status_of(c) == 'reserved':
+                        c['picked_up_date'] = str(c.get('out') or due)
+                    c['status'] = 'returned'; c['returned'] = True
+                    c['returned_date'] = min(due, today); c['returned_at'] = ''
+                    c['reconciled'] = today
+                elif action == 'picked_up':
+                    c['status'] = 'out'; c['returned'] = False; c['returned_date'] = ''
+                    c['picked_up_date'] = str(c.get('out') or today)
+                    if str(c.get('due') or '') < today:
+                        c['confirmed_out'] = today
+                    c['reconciled'] = today
+                elif action == 'with_student':
+                    c['confirmed_out'] = today; c['reconciled'] = today
+                n += 1
+            save_checkouts(items)
+        self.json_response(200, {'ok': True, 'updated': n})
+
+    def handle_camera_waitlist_give(self):
+        """AUTHED. {id: wait-list entry, camera: 'Cam 07'}: a camera is free, so the next student in line gets it.
+        Creates a one-day reservation (approved, flagged notify so the tile pulses until the teacher texts)."""
+        data = self._read_json_body()
+        if data is None:
+            return
+        wid = str(data.get('id', '')); cam = str(data.get('camera', '')).strip()
+        if cam not in ALL_CAMERAS:
+            self.json_response(400, {'error': 'Unknown camera.'}); return
+        with _checkouts_lock:
+            items = load_checkouts()
+            with _waitlist_lock:
+                wl = _load_json_list(WAITLIST_PATH)
+                w = next((x for x in wl if x.get('id') == wid and x.get('status') == 'waiting'), None)
+                if not w:
+                    self.json_response(400, {'error': 'That wait-list spot is no longer open.'}); return
+                day = w.get('date')
+                if any(c.get('kind') != 'equipment' and c.get('camera') == cam and status_of(c) != 'returned'
+                       and str(c.get('out', '')) <= day <= str(c.get('due') or c.get('out', '')) for c in items):
+                    self.json_response(409, {'error': cam + ' is already booked that day.'}); return
+                rec = self._new_checkout_rec({'student_id': w.get('student_id')}, 'camera', '', cam, day, day)
+                rec.update({'approved': True, 'from_waitlist': True, 'notify': True})
+                rec.pop('pending', None)
+                w['status'] = 'filled'; w['filled_id'] = rec['id']
+                _save_json_list(WAITLIST_PATH, wl)
+            items.append(rec); save_checkouts(items)
+        _log_checkout_event(rec, 'waitlist')
+        self.json_response(200, {'ok': True, 'id': rec['id']})
+
+    def handle_camera_waitlist_remove(self):
+        """AUTHED. {id}: take one student off the wait list."""
+        data = self._read_json_body()
+        if data is None:
+            return
+        wid = str(data.get('id', ''))
+        with _waitlist_lock:
+            wl = _load_json_list(WAITLIST_PATH)
+            for w in wl:
+                if w.get('id') == wid and w.get('status') == 'waiting':
+                    w['status'] = 'removed'
+            _save_json_list(WAITLIST_PATH, wl)
+        self.json_response(200, {'ok': True})
+
+    def handle_camera_roster_sync(self):
+        """AUTHED (camera key). Line Mr. Silva's roster up with his official Aeries class roster.
+        Body: {students:[{student_id, period, course, seat, first_name, last_name}], apply:bool,
+        drop_missing:bool}. Upsert only: fixes period / course / seat on existing students and adds
+        missing ones (cloned from a classmate in the same period, contacts left blank for the student
+        to fill in). Students on the server but not in the official list are only COUNTED unless
+        drop_missing is true. Without apply it is a dry run. Writes a timestamped backup first.
+        Returns counts only, never names."""
+        body = self._read_json_body()
+        if body is None:
+            return
+        incoming = [x for x in (body.get('students') or []) if isinstance(x, dict)]
+        apply_ = bool(body.get('apply')); drop = bool(body.get('drop_missing'))
+        try:
+            with open(ROSTER_PATH) as f:
+                data = json.load(f)
+        except Exception:
+            self.json_response(500, {'error': 'Roster file not readable'}); return
+        studs = [x for x in data.get('students', []) if isinstance(x, dict)]
+        def nper(v): return str(v or '').strip().lstrip('0')
+        def ncrs(v): return ' '.join(str(v or '').split()).lower()
+        by_sid = {}
+        for x in studs:
+            by_sid.setdefault(str(x.get('student_id', '')).strip(), []).append(x)
+        templates = {}
+        for x in studs:
+            templates.setdefault((nper(x.get('period')), ncrs(x.get('course'))), x)
+            templates.setdefault((nper(x.get('period')), ''), x)
+        personal = {'student_id', 'first_name', 'last_name', 'preferred_name', 'call_name', 'Seat',
+                    'Student Cell', 'student_cell', 'Parent Guardian', 'parent_guardian',
+                    'Parent Cell', 'parent_cell', 'email', 'Email', 'grade', 'Grade'}
+        rep = {'official': 0, 'ok': 0, 'period_fixed': 0, 'course_fixed': 0, 'seat_fixed': 0,
+               'added': 0, 'no_template': 0, 'server_only': 0, 'dropped': 0}
+        seen = set()
+        for inc in incoming:
+            sid = ''.join(ch for ch in str(inc.get('student_id', '')) if ch.isdigit())
+            per = nper(inc.get('period')); crs = str(inc.get('course') or '').strip()
+            seat = str(inc.get('seat') or '').strip().lstrip('0')
+            if not sid or not per:
+                continue
+            rep['official'] += 1; seen.add(sid)
+            recs = by_sid.get(sid) or []
+            if recs:
+                r = recs[0]; changed = False
+                tpl = templates.get((per, ncrs(crs))) or templates.get((per, ''))
+                if nper(r.get('period')) != per:
+                    rep['period_fixed'] += 1; changed = True
+                    if tpl:
+                        for k, v in tpl.items():
+                            if k not in personal: r[k] = v
+                    r['period'] = (tpl or {}).get('period', per)
+                if crs and ncrs(r.get('course')) != ncrs(crs):
+                    rep['course_fixed'] += 1; changed = True; r['course'] = crs
+                if seat and str(r.get('Seat', '')).strip().lstrip('0') != seat:
+                    rep['seat_fixed'] += 1; changed = True; r['Seat'] = seat
+                if not changed:
+                    rep['ok'] += 1
+            else:
+                tpl = templates.get((per, ncrs(crs))) or templates.get((per, ''))
+                if not tpl:
+                    rep['no_template'] += 1; continue
+                r = {k: v for k, v in tpl.items() if k not in personal}
+                r.update({'student_id': sid, 'first_name': str(inc.get('first_name') or '').strip(),
+                          'last_name': str(inc.get('last_name') or '').strip(), 'Seat': seat})
+                if crs: r['course'] = crs
+                studs.append(r); by_sid[sid] = [r]; rep['added'] += 1
+        if incoming:
+            periods = {nper(i.get('period')) for i in incoming}
+            keep = []
+            for x in studs:
+                sid = str(x.get('student_id', '')).strip()
+                if nper(x.get('period')) in periods and sid not in seen:
+                    rep['server_only'] += 1
+                    if drop:
+                        rep['dropped'] += 1; continue
+                keep.append(x)
+            studs = keep
+        if apply_ and incoming:
+            try:
+                ts = time.strftime('%Y%m%d-%H%M%S')
+                shutil.copyfile(ROSTER_PATH, ROSTER_PATH.replace('.json', '.bak-' + ts + '.json'))
+            except Exception:
+                self.json_response(500, {'error': 'Backup failed, nothing changed'}); return
+            data['students'] = studs
+            with open(ROSTER_PATH, 'w') as f:
+                json.dump(data, f)
+            _silva_ids_cache['ids'] = None
+        rep['applied'] = bool(apply_ and incoming)
+        self.json_response(200, rep)
+
     def handle_camera_attendance(self):
         """AUTHED (camera key). Mr. Silva's roll-taker. POST body:
           {op:'get', date?}  -> {date, roster, marks, locks, dates}  (roster = seat/student per period;
@@ -3394,14 +3798,23 @@ class Handler(BaseHTTPRequestHandler):
                 if _dup:
                     self.json_response(409, {'error': 'You can only reserve one ' + _dup + ' per day. You already have one for that day.'})
                     return
+            bag = str(data.get('bag', ''))[:32]
+            merged = False
             with _checkouts_lock:
                 items = load_checkouts()
                 grp = str(data.get('group', '')).strip()
                 if not grp:
-                    grp = _single_camera_group(items, sid, out, due)   # a-la-carte gear folds into the student's same-dates camera kit
+                    # Same student, same day: fold into their existing reservation (camera kit first, else their
+                    # first same-day gear), so a forgotten extra item joins the booking instead of floating alone.
+                    _lead = _same_day_lead(items, sid, out, due, approved=not data.get('request'))
+                    if _lead:
+                        grp = str(_lead.get('id', ''))
+                        merged = (not bag) or (str(_lead.get('bag', '')) != bag)   # a different checkout, not this same bag
                 rec = self._new_checkout_rec(data, 'equipment', item, '', out, due, grp)
+                if bag: rec['bag'] = bag
                 items.append(rec); save_checkouts(items)
-            self.json_response(200, {'ok': True, 'id': rec['id'], 'message': 'Reserved.'})
+            self.json_response(200, {'ok': True, 'id': rec['id'], 'merged': merged,
+                                     'message': 'Added to your reservation.' if merged else 'Reserved.'})
             return
         camera = str(data.get('camera', '')).strip()
         if not sid or not camera or not due:
@@ -3482,12 +3895,31 @@ class Handler(BaseHTTPRequestHandler):
         if vip:
             for r_ in [rec] + extra_recs:
                 r_['vip'] = True; r_['vip_pool'] = vip_pool; r_['vip_date'] = time.strftime('%Y-%m-%d')
+        bag = str(data.get('bag', ''))[:32]
+        if bag:
+            for r_ in [rec] + extra_recs: r_['bag'] = bag
+        merged = False
         with _checkouts_lock:
             items = load_checkouts()
+            # The student already has gear booked for these same dates (no camera yet): that gear now travels
+            # with this camera, so the teacher sees ONE reservation (Chris 2026-12-03).
+            _appr = bool(rec.get('approved', True))
+            if not any(c.get('kind') != 'equipment' and str(c.get('student_id', '')).strip() == str(rec.get('student_id', '')).strip()
+                       and c.get('out') == out and c.get('due') == due and status_of(c) != 'returned' for c in items):
+                for c in items:
+                    if (c.get('kind') == 'equipment' and str(c.get('student_id', '')).strip() == str(rec.get('student_id', '')).strip()
+                            and c.get('out') == out and c.get('due') == due and status_of(c) != 'returned'
+                            and bool(c.get('approved', True)) == _appr):
+                        g = str(c.get('group', '')).strip()
+                        if not g or not any(x.get('id') == g and x.get('kind') != 'equipment' for x in items):
+                            c['group'] = rec['id']
+                            if (not bag) or str(c.get('bag', '')) != bag:
+                                merged = True
             items.append(rec)
             items.extend(extra_recs)
             save_checkouts(items)
-        self.json_response(200, {'ok': True, 'id': rec['id'], 'message': 'Reserved. See Mr. Silva to pick up your camera.'})
+        self.json_response(200, {'ok': True, 'id': rec['id'], 'merged': merged,
+                                 'message': 'Added to your reservation.' if merged else 'Reserved. See Mr. Silva to pick up your camera.'})
 
     def _one_per_day_conflict(self, sid, kind, item, camera, out, due):
         """One-per-type-per-day rule (students only; the teacher console overrides it). At most ONE camera

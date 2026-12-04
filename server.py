@@ -947,6 +947,33 @@ def _same_day_lead(items, sid, out, due, approved=True):
     gear.sort(key=lambda c: str(c.get('created', '')) or str(c.get('id', '')))
     return gear[0] if gear else None
 
+def heal_empty_camera_records():
+    """Every start (idempotent; Chris 2026-12-04): a camera record whose camera was removed (camera '') is not a
+    real booking. Its gear is re-led by the first-booked piece and the empty record is deleted, so the board shows
+    "SPEEDLITE 04 +2", never "CAMERA +3"."""
+    try:
+        with _checkouts_lock:
+            items = load_checkouts()
+            empty = [c for c in items if c.get('kind') != 'equipment' and not str(c.get('camera', '')).strip()
+                     and status_of(c) != 'returned']
+            if not empty:
+                return
+            gone = set()
+            for e in empty:
+                kids = [c for c in items if c.get('group') == e.get('id') and c.get('id') != e.get('id')]
+                kids.sort(key=lambda c: (str(c.get('created', '')), str(c.get('id', ''))))
+                if kids:
+                    lead = kids[0]
+                    lead['group'] = ''
+                    for k in kids[1:]:
+                        k['group'] = lead.get('id')
+                gone.add(e.get('id'))
+            items = [c for c in items if c.get('id') not in gone]
+            save_checkouts(items)
+            print(f'[heal] removed {len(gone)} empty camera record(s)')
+    except Exception as ex:
+        print(f'[heal] empty camera skipped: {ex}')
+
 def fix_cam05_mixup_20261204():
     """ONE-TIME data fix (Chris 2026-12-04): Cam 05 was tapped With Student for Friday's student by mistake while
     Thursday's student (never marked With Student) still had it. Thursday's reservation becomes With Student since
@@ -4733,6 +4760,7 @@ if __name__ == '__main__':
         except Exception as e:
             print(f'  Canvas token test: FAILED ({e})')
     fix_cam05_mixup_20261204()   # one-time Cam 05 data fix (marker file)
+    heal_empty_camera_records()   # a camera removed from a reservation never leaves a "CAMERA" tile
     repair_orphan_gear_links()   # one-time heal of gear whose camera link was lost (idempotent)
     server = ThreadedHTTPServer(('0.0.0.0', PORT), Handler)
     server.serve_forever()

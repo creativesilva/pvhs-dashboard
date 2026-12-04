@@ -947,6 +947,38 @@ def _same_day_lead(items, sid, out, due, approved=True):
     gear.sort(key=lambda c: str(c.get('created', '')) or str(c.get('id', '')))
     return gear[0] if gear else None
 
+def fix_cam05_mixup_20261204():
+    """ONE-TIME data fix (Chris 2026-12-04): Cam 05 was tapped With Student for Friday's student by mistake while
+    Thursday's student (never marked With Student) still had it. Thursday's reservation becomes With Student since
+    its pickup day; Friday's goes back On Cart. Runs once (marker file) and only if the records still look like
+    the mix-up, so it can never touch anything else."""
+    marker = os.path.join(_data_dir(), 'fix_cam05_20261204.done')
+    if os.path.exists(marker):
+        return
+    try:
+        with _checkouts_lock:
+            items = load_checkouts()
+            cams = [c for c in items if c.get('kind') != 'equipment' and c.get('camera') == 'Cam 05']
+            thu = [c for c in cams if status_of(c) == 'reserved' and c.get('out') == '2026-12-03']
+            fri = [c for c in cams if status_of(c) == 'out' and c.get('out') == '2026-12-04']
+            if len(thu) == 1 and len(fri) == 1:
+                tid, fid = thu[0].get('id'), fri[0].get('id')
+                for c in items:
+                    g = c.get('group') or c.get('id')
+                    if c.get('id') == tid or g == tid:
+                        if status_of(c) == 'reserved':
+                            c['status'] = 'out'; c['returned'] = False; c['returned_date'] = ''
+                            c['picked_up_date'] = '2026-12-03'; c['reconciled'] = '2026-12-04'
+                    elif c.get('id') == fid or g == fid:
+                        if status_of(c) == 'out':
+                            stamp_status(c, 'reserved')
+                save_checkouts(items)
+                print('[fix] Cam 05 mix-up corrected')
+        with open(marker, 'w') as f:
+            f.write('done')
+    except Exception as e:
+        print(f'[fix] cam05 skipped: {e}')
+
 def repair_orphan_gear_links():
     """One-time heal (runs on startup, idempotent): link any orphaned gear (kind=equipment, no group, not
     returned) to its same-student, same-dates single camera, so it folds into that kit instead of floating
@@ -4695,6 +4727,7 @@ if __name__ == '__main__':
                 print(f'  Canvas token test: OK ({r.status})')
         except Exception as e:
             print(f'  Canvas token test: FAILED ({e})')
+    fix_cam05_mixup_20261204()   # one-time Cam 05 data fix (marker file)
     repair_orphan_gear_links()   # one-time heal of gear whose camera link was lost (idempotent)
     server = ThreadedHTTPServer(('0.0.0.0', PORT), Handler)
     server.serve_forever()

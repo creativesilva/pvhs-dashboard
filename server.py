@@ -3361,12 +3361,17 @@ class Handler(BaseHTTPRequestHandler):
         data = self._read_json_body()
         if data is None:
             return
-        rid = str(data.get('id', ''))
+        ids = set(str(x) for x in (data.get('ids') or [data.get('id', '')]) if x)
+        kind = str(data.get('kind', 'notified'))
+        now = time.strftime('%Y-%m-%dT%H:%M:%S')
         with _checkouts_lock:
             items = load_checkouts()
             for c in items:
-                if c.get('id') == rid:
-                    c['notify'] = False; c['notified_at'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+                if c.get('id') in ids:
+                    if kind == 'contacted':   # late kit: the teacher reached the student (clears the To-Do banner slide)
+                        c['contacted_at'] = now
+                    else:
+                        c['notify'] = False; c['notified_at'] = now
             save_checkouts(items)
         self.json_response(200, {'ok': True})
 

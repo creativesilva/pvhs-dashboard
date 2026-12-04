@@ -1071,6 +1071,22 @@ def _rate_ok(ip, limit=40, window=60):
         _lookup_hits[ip] = hits
         return True
 
+# Store-side own-photo fetch: cap how many DIFFERENT student photos one IP can pull per hour, so the
+# public (ID-only) store cannot be used to harvest the photo set. A student re-opening their own
+# profile never counts twice. Mr. Silva approved store photos with this guard (2026-12-04).
+_myhs_seen = {}
+_myhs_lock = threading.Lock()
+def _myhs_ok(ip, sid, limit=6, window=3600):
+    now = time.time()
+    with _myhs_lock:
+        seen = {k: t for k, t in _myhs_seen.get(ip, {}).items() if now - t < window}
+        if sid not in seen and len(seen) >= limit:
+            _myhs_seen[ip] = seen
+            return False
+        seen[sid] = seen.get(sid, now)
+        _myhs_seen[ip] = seen
+        return True
+
 def _roster_students():
     try:
         with open(ROSTER_PATH) as f:
@@ -2165,6 +2181,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/api/camera/student_info':
             self.handle_camera_student_info()  # PUBLIC: full contact for a full ID, for the self-edit form
+            return
+        if path == '/api/camera/my_headshot':
+            self.handle_camera_my_headshot()   # PUBLIC: a signed-in student's own headshot (POST body, per-IP capped)
             return
         if path == '/api/camera/student_update':
             self.handle_camera_student_update()# PUBLIC: a student corrects their own contact -> overrides store
@@ -3671,6 +3690,36 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'image/jpeg')
         self.send_header('Cache-Control', 'private, max-age=86400')
+        self.send_header('Content-Length', len(img))
+        self._cors_headers()
+        self.end_headers()
+        self.wfile.write(img)
+
+    def handle_camera_my_headshot(self):
+        """PUBLIC: the student store's own-profile photo. POST {student_id} (never in the URL). Only a
+        rostered student with a headshot on file; one IP may pull at most a few different students per
+        hour (_myhs_ok). Returns the JPEG, or 404 so the store shows initials."""
+        body = self._read_json_body()
+        if body is None:
+            return
+        sid = ''.join(ch for ch in str(body.get('student_id', '')) if ch.isdigit())
+        if not sid or not _HSID_RE.match(sid):
+            self.json_response(400, {'error': 'bad request'}); return
+        if not _rate_ok(self._client_ip(), limit=20) or not _myhs_ok(self._client_ip(), sid):
+            self.json_response(429, {'error': 'too many requests'}); return
+        try:
+            known = bool(resolve_student(sid).get('found'))
+        except Exception:
+            known = False
+        fpath = os.path.join(HEADSHOT_DIR, sid + '.jpg')
+        base = os.path.realpath(HEADSHOT_DIR)
+        if not known or not os.path.realpath(fpath).startswith(base + os.sep) or not os.path.isfile(fpath):
+            self.json_response(404, {'error': 'not found'}); return
+        with open(fpath, 'rb') as f:
+            img = f.read()
+        self.send_response(200)
+        self.send_header('Content-Type', 'image/jpeg')
+        self.send_header('Cache-Control', 'private, no-store')
         self.send_header('Content-Length', len(img))
         self._cors_headers()
         self.end_headers()

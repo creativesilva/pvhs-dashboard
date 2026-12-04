@@ -78,6 +78,7 @@ def face_crop(im):
     """Tight square centered on the largest detected face, sharpened and resized to OUT_PX. Falls back
     to a top-anchored crop when no face / no detector is available."""
     im = ImageOps.exif_transpose(im).convert('RGB')
+    im.thumbnail((1200, 1200), Image.LANCZOS)   # full-size camera files (e.g. 4000x6000) confuse the detector; work at a sane size
     W, H = im.size
     sq = None
     det = _face_detector()

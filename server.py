@@ -2158,6 +2158,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path.startswith('/__/auth/') or path == '/__/firebase/init.json':
+            self.proxy_firebase_auth('GET')   # same-site Google sign-in helper (see proxy_firebase_auth)
+            return
         if path == '/mcp':
             self.handle_mcp_get()
             return
@@ -2249,6 +2252,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path.startswith('/__/auth/'):
+            self.proxy_firebase_auth('POST')
+            return
         # Claude Chat Canvas connector (own secret header; content-only pages/assignments).
         if path == '/mcp':
             self.handle_mcp()
@@ -2395,6 +2401,38 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     # -- Status (unauthenticated) -------------------------------------------
+
+    # Firebase sign-in helper, served from OUR domain (Chris 2026-12-05). Sign-in used to run through
+    # girl-scouts-silva.firebaseapp.com, a different site, so Safari / Dock web-app windows blocked its
+    # storage and Google sign-in failed with "missing initial state". Pages now set
+    # authDomain:"command.creativesilva.com" (same site as www.creativesilva.com) and these paths pass
+    # through to Firebase's own helper unchanged. Needs https://command.creativesilva.com/__/auth/handler
+    # listed as an authorized redirect URI on the Google OAuth client.
+    FIREBASE_AUTH_ORIGIN = 'girl-scouts-silva.firebaseapp.com'
+    def proxy_firebase_auth(self, method):
+        try:
+            body = None
+            if method == 'POST':
+                n = int(self.headers.get('Content-Length') or 0)
+                body = self.rfile.read(n) if n > 0 else b''
+            conn = http.client.HTTPSConnection(self.FIREBASE_AUTH_ORIGIN, timeout=15, context=ssl.create_default_context())
+            hdrs = {'Accept': self.headers.get('Accept', '*/*'), 'User-Agent': self.headers.get('User-Agent', 'pvhs-dashboard')}
+            if body is not None:
+                hdrs['Content-Type'] = self.headers.get('Content-Type', 'application/x-www-form-urlencoded')
+            conn.request(method, self.path, body=body, headers=hdrs)
+            r = conn.getresponse()
+            data = r.read()
+            self.send_response(r.status)
+            for h in ('Content-Type', 'Cache-Control', 'Location', 'Content-Security-Policy', 'X-Frame-Options'):
+                v = r.getheader(h)
+                if v:
+                    self.send_header(h, v)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            conn.close()
+        except Exception as e:
+            self.json_response(502, {'error': 'sign-in helper unavailable', 'detail': str(e)[:120]})
 
     def handle_status(self):
         _cok, _cst = _canvas_health_check()

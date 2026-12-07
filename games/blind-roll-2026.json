@@ -1,0 +1,540 @@
+{
+ "_help": "One photo walk game. Copy this file, change the id, content, periods, and set open to true. Faces on a 6-sided die: give each option the face numbers that pick it. rerolls = how many second chances each student gets (0 for none).",
+ "id": "blind-roll-2026",
+ "mechanic": "dice",
+ "sides": 6,
+ "rerolls": 1,
+ "open": true,
+ "teacher": "silva",
+ "periods": [
+  "4"
+ ],
+ "title": {
+  "en": "Blind Roll",
+  "es": "Tiro a Ciegas"
+ },
+ "eyebrow": {
+  "en": "Photography 2 · Photo walk",
+  "es": "Fotografía 2 · Caminata fotográfica"
+ },
+ "lead": {
+  "en": "Roll the die 3 times. Each roll picks one concept. You capture 8 frames of each, 24 frames total. You get one second chance.",
+  "es": "Tira el dado 3 veces. Cada tiro elige un concepto. Capturas 8 fotos de cada uno, 24 en total. Tienes una segunda oportunidad."
+ },
+ "frames_each": 8,
+ "list_title": {
+  "en": "My Capture List",
+  "es": "Mi Lista de Capturas"
+ },
+ "list_note": {
+  "en": "Manual mode. These are starting settings. Check the meter in the eyepiece and change ISO if you need to.",
+  "es": "Modo manual. Son ajustes para empezar. Revisa el medidor en el visor y cambia el ISO si lo necesitas."
+ },
+ "card_meta": {
+  "en": "24 frames · Manual mode · No screen",
+  "es": "24 fotos · Modo manual · Sin pantalla"
+ },
+ "rounds": [
+  {
+   "id": "shutter",
+   "label": {
+    "en": "Shutter",
+    "es": "Obturador"
+   },
+   "die": {
+    "body": "#0fb5ae",
+    "pips": "#ffffff"
+   },
+   "options": [
+    {
+     "id": "freeze",
+     "faces": [
+      1,
+      2
+     ],
+     "name": {
+      "en": "Freeze It",
+      "es": "Congélalo"
+     },
+     "settings": [
+      {
+       "k": {
+        "en": "Mode",
+        "es": "Modo"
+       },
+       "v": "M"
+      },
+      {
+       "k": {
+        "en": "Shutter",
+        "es": "Obturador"
+       },
+       "v": "1/1000"
+      },
+      {
+       "k": {
+        "en": "Aperture",
+        "es": "Apertura"
+       },
+       "v": "f/5.6"
+      },
+      {
+       "k": {
+        "en": "ISO",
+        "es": "ISO"
+       },
+       "v": "800"
+      }
+     ],
+     "tips": {
+      "en": [
+       "Find fast action: a jump, a run, a splash.",
+       "Press halfway to focus. Press all the way at the peak of the action."
+      ],
+      "es": [
+       "Busca acción rápida: un salto, una carrera, un chapuzón.",
+       "Presiona a medias para enfocar. Presiona completo en el mejor momento."
+      ]
+     }
+    },
+    {
+     "id": "drag",
+     "faces": [
+      3,
+      4
+     ],
+     "name": {
+      "en": "Drag It",
+      "es": "Arrástralo"
+     },
+     "settings": [
+      {
+       "k": {
+        "en": "Mode",
+        "es": "Modo"
+       },
+       "v": "M"
+      },
+      {
+       "k": {
+        "en": "Shutter",
+        "es": "Obturador"
+       },
+       "v": "1/15"
+      },
+      {
+       "k": {
+        "en": "Aperture",
+        "es": "Apertura"
+       },
+       "v": "f/11"
+      },
+      {
+       "k": {
+        "en": "ISO",
+        "es": "ISO"
+       },
+       "v": "100"
+      }
+     ],
+     "tips": {
+      "en": [
+       "Hold very still. Tuck your elbows in or lean on a wall.",
+       "Find something moving past something still, like people walking by a wall."
+      ],
+      "es": [
+       "Quédate muy quieto. Pega los codos o recárgate en una pared.",
+       "Busca algo que se mueva junto a algo quieto, como gente pasando frente a una pared."
+      ]
+     }
+    },
+    {
+     "id": "pan",
+     "faces": [
+      5,
+      6
+     ],
+     "name": {
+      "en": "Pan It",
+      "es": "Barrido"
+     },
+     "settings": [
+      {
+       "k": {
+        "en": "Mode",
+        "es": "Modo"
+       },
+       "v": "M"
+      },
+      {
+       "k": {
+        "en": "Shutter",
+        "es": "Obturador"
+       },
+       "v": "1/30"
+      },
+      {
+       "k": {
+        "en": "Aperture",
+        "es": "Apertura"
+       },
+       "v": "f/8"
+      },
+      {
+       "k": {
+        "en": "ISO",
+        "es": "ISO"
+       },
+       "v": "100"
+      }
+     ],
+     "tips": {
+      "en": [
+       "Pick a subject moving across your view, like a bike or a runner.",
+       "Turn your whole body with the subject. Keep turning after you press."
+      ],
+      "es": [
+       "Elige un sujeto que cruce frente a ti, como una bici o alguien corriendo.",
+       "Gira todo el cuerpo con el sujeto. Sigue girando después de presionar."
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "light",
+   "label": {
+    "en": "Aperture and Light",
+    "es": "Apertura y luz"
+   },
+   "die": {
+    "body": "#7c5cff",
+    "pips": "#ffffff"
+   },
+   "options": [
+    {
+     "id": "melt",
+     "faces": [
+      1,
+      2
+     ],
+     "name": {
+      "en": "Melt the Background",
+      "es": "Desvanece el fondo"
+     },
+     "settings": [
+      {
+       "k": {
+        "en": "Mode",
+        "es": "Modo"
+       },
+       "v": "M"
+      },
+      {
+       "k": {
+        "en": "Shutter",
+        "es": "Obturador"
+       },
+       "v": "1/250"
+      },
+      {
+       "k": {
+        "en": "Aperture",
+        "es": "Apertura"
+       },
+       "v": {
+        "en": "Lowest f/#",
+        "es": "f/# más bajo"
+       }
+      },
+      {
+       "k": {
+        "en": "ISO",
+        "es": "ISO"
+       },
+       "v": "200"
+      }
+     ],
+     "tips": {
+      "en": [
+       "Zoom all the way in and get close to your subject.",
+       "Keep the background far away from your subject."
+      ],
+      "es": [
+       "Usa todo el zoom y acércate a tu sujeto.",
+       "Deja el fondo muy lejos de tu sujeto."
+      ]
+     }
+    },
+    {
+     "id": "sharp",
+     "faces": [
+      3,
+      4
+     ],
+     "name": {
+      "en": "Everything Sharp",
+      "es": "Todo nítido"
+     },
+     "settings": [
+      {
+       "k": {
+        "en": "Mode",
+        "es": "Modo"
+       },
+       "v": "M"
+      },
+      {
+       "k": {
+        "en": "Shutter",
+        "es": "Obturador"
+       },
+       "v": "1/125"
+      },
+      {
+       "k": {
+        "en": "Aperture",
+        "es": "Apertura"
+       },
+       "v": "f/11"
+      },
+      {
+       "k": {
+        "en": "ISO",
+        "es": "ISO"
+       },
+       "v": "400"
+      }
+     ],
+     "tips": {
+      "en": [
+       "Put something close in front and something far in back.",
+       "Focus about one third of the way into the scene."
+      ],
+      "es": [
+       "Pon algo cerca al frente y algo lejos al fondo.",
+       "Enfoca más o menos a un tercio de la escena."
+      ]
+     }
+    },
+    {
+     "id": "dark",
+     "faces": [
+      5,
+      6
+     ],
+     "name": {
+      "en": "Find the Dark",
+      "es": "Encuentra la sombra"
+     },
+     "settings": [
+      {
+       "k": {
+        "en": "Mode",
+        "es": "Modo"
+       },
+       "v": "M"
+      },
+      {
+       "k": {
+        "en": "Shutter",
+        "es": "Obturador"
+       },
+       "v": "1/500"
+      },
+      {
+       "k": {
+        "en": "Aperture",
+        "es": "Apertura"
+       },
+       "v": "f/8"
+      },
+      {
+       "k": {
+        "en": "ISO",
+        "es": "ISO"
+       },
+       "v": "100"
+      }
+     ],
+     "tips": {
+      "en": [
+       "Look for bright light right next to deep shade.",
+       "Set your exposure for the bright part. Let the shadows go black."
+      ],
+      "es": [
+       "Busca luz fuerte justo al lado de sombra profunda.",
+       "Ajusta la exposición para la parte brillante. Deja que las sombras se vuelvan negras."
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "compose",
+   "label": {
+    "en": "Composition",
+    "es": "Composición"
+   },
+   "die": {
+    "body": "#e58ff5",
+    "pips": "#1a1240"
+   },
+   "options": [
+    {
+     "id": "lines",
+     "faces": [
+      1,
+      2
+     ],
+     "name": {
+      "en": "Leading Lines",
+      "es": "Líneas guía"
+     },
+     "settings": [
+      {
+       "k": {
+        "en": "Mode",
+        "es": "Modo"
+       },
+       "v": "M"
+      },
+      {
+       "k": {
+        "en": "Shutter",
+        "es": "Obturador"
+       },
+       "v": "1/250"
+      },
+      {
+       "k": {
+        "en": "Aperture",
+        "es": "Apertura"
+       },
+       "v": "f/8"
+      },
+      {
+       "k": {
+        "en": "ISO",
+        "es": "ISO"
+       },
+       "v": "200"
+      }
+     ],
+     "tips": {
+      "en": [
+       "Use paths, rails, fences, or hallways that point into the frame.",
+       "Place your subject where the lines end."
+      ],
+      "es": [
+       "Usa caminos, barandales, cercas o pasillos que apunten hacia adentro.",
+       "Pon a tu sujeto donde terminan las líneas."
+      ]
+     }
+    },
+    {
+     "id": "frame",
+     "faces": [
+      3,
+      4
+     ],
+     "name": {
+      "en": "Frame in a Frame",
+      "es": "Marco dentro del marco"
+     },
+     "settings": [
+      {
+       "k": {
+        "en": "Mode",
+        "es": "Modo"
+       },
+       "v": "M"
+      },
+      {
+       "k": {
+        "en": "Shutter",
+        "es": "Obturador"
+       },
+       "v": "1/250"
+      },
+      {
+       "k": {
+        "en": "Aperture",
+        "es": "Apertura"
+       },
+       "v": "f/8"
+      },
+      {
+       "k": {
+        "en": "ISO",
+        "es": "ISO"
+       },
+       "v": "200"
+      }
+     ],
+     "tips": {
+      "en": [
+       "Look through doors, windows, arches, or branches.",
+       "Keep the frame dark and your subject bright."
+      ],
+      "es": [
+       "Mira a través de puertas, ventanas, arcos o ramas.",
+       "Deja el marco oscuro y a tu sujeto con luz."
+      ]
+     }
+    },
+    {
+     "id": "space",
+     "faces": [
+      5,
+      6
+     ],
+     "name": {
+      "en": "Negative Space",
+      "es": "Espacio negativo"
+     },
+     "settings": [
+      {
+       "k": {
+        "en": "Mode",
+        "es": "Modo"
+       },
+       "v": "M"
+      },
+      {
+       "k": {
+        "en": "Shutter",
+        "es": "Obturador"
+       },
+       "v": "1/500"
+      },
+      {
+       "k": {
+        "en": "Aperture",
+        "es": "Apertura"
+       },
+       "v": "f/8"
+      },
+      {
+       "k": {
+        "en": "ISO",
+        "es": "ISO"
+       },
+       "v": "100"
+      }
+     ],
+     "tips": {
+      "en": [
+       "Make your subject small. Leave lots of empty sky or wall.",
+       "Place your subject on a thirds line, not in the center."
+      ],
+      "es": [
+       "Haz a tu sujeto pequeño. Deja mucho cielo o pared vacía.",
+       "Pon a tu sujeto en una línea de tercios, no en el centro."
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}

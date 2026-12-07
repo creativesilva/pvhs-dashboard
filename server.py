@@ -584,25 +584,66 @@ def _save_json_list(path, items):
         json.dump(items, f)
     os.replace(tmp, path)
 
-# ---- BLIND ROLL dice game (Photo 2, Period 4, Dec 2026). Each eligible student gets exactly 3 rolls,
-# one per category, decided and LOCKED on the server (never the browser). Mr. Silva can reset a student.
-# Content (settings, tips) lives in the store page; the server only stores which concept was rolled.
+# ---- PHOTO WALK GAMES (framework, Dec 2026). One JSON file per game in games/ (see games/README.md).
+# A game has rounds; each round is one throw of a die whose faces pick one option. The server rolls with a
+# secure random number and SAVES the result before answering, so a refresh or a second device can never
+# re-roll. Mr. Silva can reset a student. The store and the Equipment Manager render everything from the JSON.
+GAMES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'games')
 DICE_PATH = os.path.join(_data_dir(), 'dice_rolls.json')
-DICE_GAME = {'id': 'blind-roll-2026', 'periods': ('4',), 'open': True}
-DICE_CATEGORIES = [
-    ('shutter', ['freeze', 'drag', 'pan']),
-    ('light', ['melt', 'sharp', 'dark']),
-    ('compose', ['lines', 'frame', 'space']),
-]
 _dice_lock = threading.Lock()
+_games_cache = {'sig': None, 'games': []}
+
+def _games():
+    """Every valid game definition, re-read whenever a file in games/ changes."""
+    try:
+        files = sorted(f for f in os.listdir(GAMES_DIR) if f.endswith('.json'))
+        sig = tuple((f, os.path.getmtime(os.path.join(GAMES_DIR, f))) for f in files)
+    except Exception:
+        return []
+    if sig == _games_cache['sig']:
+        return _games_cache['games']
+    out = []
+    for f in files:
+        try:
+            with open(os.path.join(GAMES_DIR, f), encoding='utf-8') as fh:
+                g = json.load(fh)
+            if g.get('id') and g.get('rounds'):
+                g['periods'] = [str(p).lstrip('0') for p in g.get('periods', [])]
+                out.append(g)
+        except Exception as e:
+            print('[games] skipped', f, e)
+    _games_cache.update(sig=sig, games=out)
+    return out
+
+def _game_by_id(gid):
+    return next((g for g in _games() if g['id'] == gid), None)
+
+def _game_matches(g, r):
+    if not r.get('found'):
+        return False
+    per = ''.join(ch for ch in str(r.get('period', '')) if ch.isdigit()).lstrip('0')
+    teach = str(g.get('teacher', '')).lower()
+    return per in g['periods'] and (not teach or teach in str(r.get('teacher', '')).lower())
+
+def _game_for(r):
+    """The game this student plays: an open game first, else a closed one (so a finished list still shows)."""
+    m = [g for g in _games() if _game_matches(g, r)]
+    m.sort(key=lambda g: 0 if g.get('open') else 1)
+    return m[0] if m else None
 
 def _dice_load():
     try:
         with open(DICE_PATH) as f:
             v = json.load(f)
-        return v if isinstance(v, dict) else {}
+        v = v if isinstance(v, dict) else {}
     except Exception:
-        return {}
+        v = {}
+    # one-time migration: the first version stored {sid: {game, rolls}} at the top level
+    old = [k for k, x in v.items() if isinstance(x, dict) and 'rolls' in x]
+    for k in old:
+        rec = v.pop(k)
+        v.setdefault(rec.get('game') or 'blind-roll-2026', {})[k] = {'rolls': rec.get('rolls', [])}
+    return v
 
 def _dice_save(d):
     tmp = DICE_PATH + '.tmp'
@@ -610,12 +651,12 @@ def _dice_save(d):
         json.dump(d, f)
     os.replace(tmp, DICE_PATH)
 
-def _dice_eligible(r):
-    """Mr. Silva's own Period 4 (Photo 2) students, plus the test student."""
-    if not r.get('found'):
-        return False
-    per = ''.join(ch for ch in str(r.get('period', '')) if ch.isdigit()).lstrip('0')
-    return per in DICE_GAME['periods'] and str(r.get('teacher', '')).lower().find('silva') >= 0
+def _game_option(g, rnd, die):
+    for o in rnd.get('options', []):
+        if die in o.get('faces', []):
+            return o
+    opts = rnd.get('options', [])
+    return opts[(die - 1) * len(opts) // int(g.get('sides', 6))] if opts else {'id': ''}
 
 def _waitlist_active(day=None, pool=None):
     """Students still waiting, oldest first. Entries for past days drop off on their own."""
@@ -3453,9 +3494,9 @@ class Handler(BaseHTTPRequestHandler):
         self.json_response(200, {'periods': _photowalk_seatmap()})
 
     def handle_camera_dice(self):
-        """PUBLIC (rate limited). {student_id, action: status|roll}. Blind Roll: 3 rolls per student, one per
-        category, in order. The server picks the concept with a secure random choice and saves it before
-        answering, so refreshing or a second device can never re-roll. Only Mr. Silva can reset."""
+        """PUBLIC (rate limited). {student_id, action: status|roll|reroll, round}. Photo walk game: one throw per round, in
+        order. The server rolls the die and saves it before answering. Returns the game definition so the
+        store can render any game from its JSON."""
         if not _rate_ok(self._client_ip()):
             self.json_response(429, {'error': 'Too many tries, slow down.'}); return
         data = self._read_json_body()
@@ -3463,45 +3504,70 @@ class Handler(BaseHTTPRequestHandler):
             return
         sid = ''.join(ch for ch in str(data.get('student_id', '')) if ch.isdigit())
         r = resolve_student(sid) if sid else {'found': False}
-        if not _dice_eligible(r):
+        g = _game_for(r)
+        if not g:
             self.json_response(200, {'ok': True, 'eligible': False}); return
         import secrets
+        rounds = g['rounds']
         with _dice_lock:
             d = _dice_load()
-            rec = d.get(sid) if isinstance(d.get(sid), dict) else {'game': DICE_GAME['id'], 'rolls': []}
-            rolls = rec.get('rolls') or []
-            if str(data.get('action', 'status')) == 'roll':
-                if not DICE_GAME['open']:
-                    self.json_response(200, {'ok': False, 'eligible': True, 'closed': True, 'rolls': rolls}); return
-                if len(rolls) >= len(DICE_CATEGORIES):
-                    self.json_response(200, {'ok': True, 'eligible': True, 'locked': True, 'rolls': rolls}); return
-                cat, opts = DICE_CATEGORIES[len(rolls)]
-                die = secrets.randbelow(6) + 1          # a real six-sided die: 1-2, 3-4, 5-6 -> the 3 concepts
-                rolls.append({'cat': cat, 'die': die, 'concept': opts[(die - 1) // 2], 'at': time.strftime('%Y-%m-%d %H:%M')})
-                rec.update({'game': DICE_GAME['id'], 'rolls': rolls})
-                d[sid] = rec
+            rec = d.get(g['id'], {}).get(sid) or {}
+            rolls, rer = rec.get('rolls', []), rec.get('rerolls', [])
+            allowed = int(g.get('rerolls', 0))
+            action = str(data.get('action', 'status'))
+            def throw(rnd):
+                die = secrets.randbelow(int(g.get('sides', 6))) + 1
+                return {'cat': rnd['id'], 'die': die, 'concept': _game_option(g, rnd, die).get('id', ''),
+                        'at': time.strftime('%Y-%m-%d %H:%M')}
+            if action in ('roll', 'reroll') and not g.get('open'):
+                self.json_response(200, {'ok': False, 'eligible': True, 'closed': True, 'game': g, 'rolls': rolls,
+                                         'rerolls_left': max(0, allowed - len(rer))}); return
+            changed = False
+            if action == 'roll' and len(rolls) < len(rounds):
+                rolls.append(throw(rounds[len(rolls)])); changed = True
+            elif action == 'reroll':
+                try:
+                    i = int(data.get('round', -1))
+                except Exception:
+                    i = -1
+                if 0 <= i < len(rolls) and len(rer) < allowed:     # one second chance, decided by the server
+                    old = rolls[i]
+                    rolls[i] = dict(throw(rounds[i]), reroll=True)
+                    rer.append({'round': i, 'from': old, 'at': rolls[i]['at']}); changed = True
+                else:
+                    self.json_response(200, {'ok': False, 'eligible': True, 'game': g, 'rolls': rolls, 'error': 'no_reroll',
+                                             'locked': len(rolls) >= len(rounds), 'rerolls_left': max(0, allowed - len(rer))}); return
+            if changed:
+                d.setdefault(g['id'], {})[sid] = {'rolls': rolls, 'rerolls': rer}
                 _dice_save(d)
-        self.json_response(200, {'ok': True, 'eligible': True, 'open': DICE_GAME['open'],
-                                 'locked': len(rolls) >= len(DICE_CATEGORIES), 'rolls': rolls})
+        self.json_response(200, {'ok': True, 'eligible': True, 'open': bool(g.get('open')), 'game': g,
+                                 'locked': len(rolls) >= len(rounds), 'rolls': rolls,
+                                 'rerolls_left': max(0, allowed - len(rer))})
 
     def handle_camera_dice_admin(self):
-        """Camera auth. {action: list|reset, student_id}. list = every Period 4 student with their rolls (or
-        none yet); reset = clear one student so they can roll all 3 again."""
+        """Camera auth. {action: games|list|reset, game, student_id}. games = every game (id, title, periods,
+        open). list = every student in that game's periods with their rolls. reset = clear one student."""
         data = self._read_json_body()
         if data is None:
             return
         action = str(data.get('action', 'list'))
+        games = _games()
+        if action == 'games':
+            self.json_response(200, {'ok': True, 'games': [{'id': g['id'], 'title': g.get('title'), 'periods': g['periods'],
+                                                             'open': bool(g.get('open'))} for g in games]}); return
+        g = _game_by_id(str(data.get('game', ''))) or next((x for x in games if x.get('open')), games[0] if games else None)
+        if not g:
+            self.json_response(200, {'ok': True, 'game': None, 'students': []}); return
         if action == 'reset':
             sid = ''.join(ch for ch in str(data.get('student_id', '')) if ch.isdigit())
             with _dice_lock:
                 d = _dice_load()
-                existed = sid in d
-                d.pop(sid, None)
+                existed = sid in d.get(g['id'], {})
+                d.get(g['id'], {}).pop(sid, None)
                 _dice_save(d)
             self.json_response(200, {'ok': True, 'reset': existed}); return
-        d = _dice_load()
-        out = []
-        seen = set()
+        d = _dice_load().get(g['id'], {})
+        out, seen = [], set()
         for st in _roster_students():
             if not isinstance(st, dict):
                 continue
@@ -3509,16 +3575,17 @@ class Handler(BaseHTTPRequestHandler):
             if not sid or sid in seen:
                 continue
             r = resolve_student(sid)
-            if not _dice_eligible(r):
+            if not _game_matches(g, r):
                 continue
             seen.add(sid)
             out.append({'sid': sid, 'first': r.get('first', ''), 'last': r.get('last', ''),
-                        'rolls': (d.get(sid) or {}).get('rolls', [])})
-        if DEMO_ARIELLA_ID not in seen:
+                        'rolls': (d.get(sid) or {}).get('rolls', []), 'rerolls': (d.get(sid) or {}).get('rerolls', [])})
+        if DEMO_ARIELLA_ID not in seen and _game_matches(g, resolve_student(DEMO_ARIELLA_ID)):
             out.append({'sid': DEMO_ARIELLA_ID, 'first': 'Ariella', 'last': 'Silva (test)',
-                        'rolls': (d.get(DEMO_ARIELLA_ID) or {}).get('rolls', [])})
+                        'rolls': (d.get(DEMO_ARIELLA_ID) or {}).get('rolls', []),
+                        'rerolls': (d.get(DEMO_ARIELLA_ID) or {}).get('rerolls', [])})
         out.sort(key=lambda x: (x['last'].lower(), x['first'].lower()))
-        self.json_response(200, {'ok': True, 'game': DICE_GAME['id'], 'open': DICE_GAME['open'], 'students': out})
+        self.json_response(200, {'ok': True, 'game': g, 'open': bool(g.get('open')), 'students': out})
 
     def handle_camera_waitlist(self):
         """PUBLIC (rate limited). {student_id, action: join|leave|status, date}. A student on a roster joins the

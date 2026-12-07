@@ -770,8 +770,13 @@ def _vip_board(items):
 _lb_cache = {}
 
 def _lb_name(r):
-    first = str(r.get('first') or '').strip() or str(r.get('name', '')).split(',')[-1].strip().split(' ')[0]
+    """'(Leo) Leo N' + 'Rivera' -> 'Leo R.'  Nickname in parentheses wins, else the first word. No middle names."""
+    import re
+    first = str(r.get('first') or '').strip() or str(r.get('name', '')).split(',')[-1].strip()
     last = str(r.get('last') or '').strip() or str(r.get('name', '')).split(',')[0].strip()
+    nick = re.search(r'\(([^)]+)\)', first)
+    first = (nick.group(1) if nick else re.sub(r'\([^)]*\)', '', first)).strip().split(' ')[0] if first else ''
+    last = re.sub(r'\([^)]*\)', '', last).strip()
     return (first + (' ' + last[0].upper() + '.' if last else '')).strip()
 
 def _lb_board(pool, per, teacher):

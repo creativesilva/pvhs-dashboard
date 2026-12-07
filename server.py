@@ -3476,7 +3476,8 @@ class Handler(BaseHTTPRequestHandler):
                 if len(rolls) >= len(DICE_CATEGORIES):
                     self.json_response(200, {'ok': True, 'eligible': True, 'locked': True, 'rolls': rolls}); return
                 cat, opts = DICE_CATEGORIES[len(rolls)]
-                rolls.append({'cat': cat, 'concept': secrets.choice(opts), 'at': time.strftime('%Y-%m-%d %H:%M')})
+                die = secrets.randbelow(6) + 1          # a real six-sided die: 1-2, 3-4, 5-6 -> the 3 concepts
+                rolls.append({'cat': cat, 'die': die, 'concept': opts[(die - 1) // 2], 'at': time.strftime('%Y-%m-%d %H:%M')})
                 rec.update({'game': DICE_GAME['id'], 'rolls': rolls})
                 d[sid] = rec
                 _dice_save(d)

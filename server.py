@@ -651,6 +651,21 @@ def _dice_save(d):
         json.dump(d, f)
     os.replace(tmp, DICE_PATH)
 
+_dice_hits = {}
+def _dice_rate_ok(ip, sid, per_student=30, per_ip=900, window=60):
+    now = time.time()
+    with _lookup_lock:
+        ok = True
+        for k, lim in ((('s', ip, sid), per_student), (('i', ip), per_ip)):
+            hits = [t for t in _dice_hits.get(k, []) if now - t < window]
+            if len(hits) >= lim:
+                ok = False
+            _dice_hits[k] = hits
+        if ok:
+            for k in (('s', ip, sid), ('i', ip)):
+                _dice_hits[k].append(now)
+        return ok
+
 def _game_option(g, rnd, die):
     for o in rnd.get('options', []):
         if die in o.get('faces', []):
@@ -3497,12 +3512,14 @@ class Handler(BaseHTTPRequestHandler):
         """PUBLIC (rate limited). {student_id, action: status|roll|reroll, round}. Photo walk game: one throw per round, in
         order. The server rolls the die and saves it before answering. Returns the game definition so the
         store can render any game from its JSON."""
-        if not _rate_ok(self._client_ip()):
-            self.json_response(429, {'error': 'Too many tries, slow down.'}); return
         data = self._read_json_body()
         if data is None:
             return
         sid = ''.join(ch for ch in str(data.get('student_id', '')) if ch.isdigit())
+        # The whole class shares one school Wi-Fi address, so limit per STUDENT (plus a wide per-address cap),
+        # not the shared 40-a-minute lookup limit, or a class rolling together gets blocked.
+        if not _dice_rate_ok(self._client_ip(), sid):
+            self.json_response(429, {'error': 'Too many tries, slow down.'}); return
         r = resolve_student(sid) if sid else {'found': False}
         g = _game_for(r)
         if not g:

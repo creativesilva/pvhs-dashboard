@@ -785,6 +785,7 @@ def _lb_board(pool, per, teacher):
     if hit and time.time() - hit[0] < 60:
         return hit[1]
     items = load_checkouts()
+    last = _lb_last_rented(items)
     seen, rows = set(), []
     src = list(_roster_students()) + list(_GARCIA_STUDENTS or [])
     for st in src:
@@ -802,15 +803,31 @@ def _lb_board(pool, per, teacher):
         if str(r.get('teacher', '')).lower() != teacher:
             continue
         rw = _vip_rewards(sid, pool, items)
-        rows.append({'sid': sid, 'name': _lb_name(r), 'points': rw['points'], 'on_time': rw['on_time']})
-    rows.sort(key=lambda x: (-x['points'], -x['on_time'], x['name'].lower()))
-    rank, prev = 0, None
-    for i, x in enumerate(rows):
-        if (x['points'], x['on_time']) != prev:
-            rank, prev = i + 1, (x['points'], x['on_time'])
-        x['rank'] = rank
+        rows.append({'sid': sid, 'name': _lb_name(r), 'points': rw['points'], 'on_time': rw['on_time'], 'last': last.get(sid, '')})
+    _lb_rank(rows)
     _lb_cache[key] = (time.time(), rows)
     return rows
+
+def _lb_last_rented(items):
+    """sid -> the most recent day they actually picked up a rental (out or returned), for breaking ties."""
+    last = {}
+    for c in items:
+        if status_of(c) not in ('out', 'returned'):
+            continue
+        sid = str(c.get('student_id', '')).strip()
+        d = str(c.get('picked_up_at') or c.get('out') or '')
+        if sid and d > last.get(sid, ''):
+            last[sid] = d
+    return last
+
+def _lb_rank(rows):
+    """Most points first. A tie goes to whoever rented most recently (Chris 2026-12-07). Every student gets
+    their own place: 1st, 2nd, 3rd, never a shared rank."""
+    rows.sort(key=lambda x: x['name'].lower())
+    rows.sort(key=lambda x: x.get('last', ''), reverse=True)
+    rows.sort(key=lambda x: x['points'], reverse=True)
+    for i, x in enumerate(rows):
+        x['rank'] = i + 1
 
 def _ban_status(sid):
     """Reservation lockout for one student, read from the overrides store. 'ban_until' is a YYYY-MM-DD
@@ -3575,14 +3592,12 @@ class Handler(BaseHTTPRequestHandler):
         teacher = str(r.get('teacher', '')).lower()
         rows = list(_lb_board(pool, per, teacher))
         if sid not in {x['sid'] for x in rows}:      # the test student is not on a roster file
-            rw = _vip_rewards(sid, pool)
-            rows.append({'sid': sid, 'name': _lb_name(r), 'points': rw['points'], 'on_time': rw['on_time'], 'rank': 0})
-            rows.sort(key=lambda x: (-x['points'], -x['on_time'], x['name'].lower()))
-            rank, prev = 0, None
-            for i, x in enumerate(rows):
-                if (x['points'], x['on_time']) != prev:
-                    rank, prev = i + 1, (x['points'], x['on_time'])
-                x['rank'] = rank
+            items = load_checkouts()
+            rw = _vip_rewards(sid, pool, items)
+            rows = [dict(x) for x in rows]
+            rows.append({'sid': sid, 'name': _lb_name(r), 'points': rw['points'], 'on_time': rw['on_time'],
+                         'last': _lb_last_rented(items).get(sid, '')})
+            _lb_rank(rows)
         me = next(x for x in rows if x['sid'] == sid)
         above = [x for x in rows if x['points'] > me['points']]
         gap = (min(x['points'] for x in above) - me['points']) if above else 0

@@ -764,6 +764,49 @@ def _vip_board(items):
     board.sort(key=lambda b: (-b['vip'], -b['points'], b['name']))
     return board
 
+# ---- Student-facing leaderboard (Chris 2026-12-07): one board per teacher + period. Students see ONLY their
+# own class: the top 3 by points (first name + last initial) and their OWN rank and points. Nobody else's rank,
+# id, or full name ever leaves the server. Rewards are on for the Silva and Garcia pools only.
+_lb_cache = {}
+
+def _lb_name(r):
+    first = str(r.get('first') or '').strip() or str(r.get('name', '')).split(',')[-1].strip().split(' ')[0]
+    last = str(r.get('last') or '').strip() or str(r.get('name', '')).split(',')[0].strip()
+    return (first + (' ' + last[0].upper() + '.' if last else '')).strip()
+
+def _lb_board(pool, per, teacher):
+    key = (pool, per, teacher)
+    hit = _lb_cache.get(key)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    items = load_checkouts()
+    seen, rows = set(), []
+    src = list(_roster_students()) + list(_GARCIA_STUDENTS or [])
+    for st in src:
+        if not isinstance(st, dict):
+            continue
+        sid = str(st.get('student_id') or st.get('Student ID') or st.get('sid') or '').strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        r = resolve_student(sid)
+        if not r.get('found') or _pool_for_student(r) != pool:
+            continue
+        if ''.join(ch for ch in str(r.get('period', '')) if ch.isdigit()).lstrip('0') != per:
+            continue
+        if str(r.get('teacher', '')).lower() != teacher:
+            continue
+        rw = _vip_rewards(sid, pool, items)
+        rows.append({'sid': sid, 'name': _lb_name(r), 'points': rw['points'], 'on_time': rw['on_time']})
+    rows.sort(key=lambda x: (-x['points'], -x['on_time'], x['name'].lower()))
+    rank, prev = 0, None
+    for i, x in enumerate(rows):
+        if (x['points'], x['on_time']) != prev:
+            rank, prev = i + 1, (x['points'], x['on_time'])
+        x['rank'] = rank
+    _lb_cache[key] = (time.time(), rows)
+    return rows
+
 def _ban_status(sid):
     """Reservation lockout for one student, read from the overrides store. 'ban_until' is a YYYY-MM-DD
     date (the day the lockout lifts), the string 'permanent', or empty. A date in the past counts as
@@ -2375,6 +2418,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/camera/waitlist':
             self.handle_camera_waitlist()         # PUBLIC: a student joins / leaves / checks the camera wait list
             return
+        if path == '/api/camera/leaderboard':
+            self.handle_camera_leaderboard(); return   # PUBLIC: this student's class board (top 3 + own spot)
         if path == '/api/camera/dice':
             self.handle_camera_dice()             # PUBLIC: Blind Roll dice game (3 server-locked rolls)
             return
@@ -3507,6 +3552,39 @@ class Handler(BaseHTTPRequestHandler):
     def handle_camera_seatmap(self):
         """AUTHED (camera key). Seat -> student per period for the Photo Walk Log. Server-side only."""
         self.json_response(200, {'periods': _photowalk_seatmap()})
+
+    def handle_camera_leaderboard(self):
+        """PUBLIC (rate limited). {student_id}. This student's class board: top 3 (first name + last initial,
+        points, rank) and their own rank, points, and the gap to the next spot up. Nothing else."""
+        data = self._read_json_body()
+        if data is None:
+            return
+        sid = ''.join(ch for ch in str(data.get('student_id', '')) if ch.isdigit())
+        if not _dice_rate_ok(self._client_ip(), 'lb' + sid):
+            self.json_response(429, {'error': 'Too many tries, slow down.'}); return
+        r = resolve_student(sid) if sid else {'found': False}
+        pool = _pool_for_student(r) if r.get('found') else ''
+        if pool not in VIP_POOLS:
+            self.json_response(200, {'ok': True, 'eligible': False}); return
+        per = ''.join(ch for ch in str(r.get('period', '')) if ch.isdigit()).lstrip('0')
+        teacher = str(r.get('teacher', '')).lower()
+        rows = list(_lb_board(pool, per, teacher))
+        if sid not in {x['sid'] for x in rows}:      # the test student is not on a roster file
+            rw = _vip_rewards(sid, pool)
+            rows.append({'sid': sid, 'name': _lb_name(r), 'points': rw['points'], 'on_time': rw['on_time'], 'rank': 0})
+            rows.sort(key=lambda x: (-x['points'], -x['on_time'], x['name'].lower()))
+            rank, prev = 0, None
+            for i, x in enumerate(rows):
+                if (x['points'], x['on_time']) != prev:
+                    rank, prev = i + 1, (x['points'], x['on_time'])
+                x['rank'] = rank
+        me = next(x for x in rows if x['sid'] == sid)
+        above = [x for x in rows if x['points'] > me['points']]
+        gap = (min(x['points'] for x in above) - me['points']) if above else 0
+        top = [{'name': x['name'], 'points': x['points'], 'rank': x['rank'], 'me': x['sid'] == sid}
+               for x in rows if x['points'] > 0][:3]
+        self.json_response(200, {'ok': True, 'eligible': True, 'period': per, 'top': top, 'size': len(rows),
+                                 'me': {'rank': me['rank'] if me['points'] > 0 else None, 'points': me['points'], 'gap': gap}})
 
     def handle_camera_dice(self):
         """PUBLIC (rate limited). {student_id, action: status|roll|reroll, round}. Photo walk game: one throw per round, in

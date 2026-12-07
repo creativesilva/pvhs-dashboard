@@ -584,6 +584,39 @@ def _save_json_list(path, items):
         json.dump(items, f)
     os.replace(tmp, path)
 
+# ---- BLIND ROLL dice game (Photo 2, Period 4, Dec 2026). Each eligible student gets exactly 3 rolls,
+# one per category, decided and LOCKED on the server (never the browser). Mr. Silva can reset a student.
+# Content (settings, tips) lives in the store page; the server only stores which concept was rolled.
+DICE_PATH = os.path.join(_data_dir(), 'dice_rolls.json')
+DICE_GAME = {'id': 'blind-roll-2026', 'periods': ('4',), 'open': True}
+DICE_CATEGORIES = [
+    ('shutter', ['freeze', 'drag', 'pan']),
+    ('light', ['melt', 'sharp', 'dark']),
+    ('compose', ['lines', 'frame', 'space']),
+]
+_dice_lock = threading.Lock()
+
+def _dice_load():
+    try:
+        with open(DICE_PATH) as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else {}
+    except Exception:
+        return {}
+
+def _dice_save(d):
+    tmp = DICE_PATH + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(d, f)
+    os.replace(tmp, DICE_PATH)
+
+def _dice_eligible(r):
+    """Mr. Silva's own Period 4 (Photo 2) students, plus the test student."""
+    if not r.get('found'):
+        return False
+    per = ''.join(ch for ch in str(r.get('period', '')) if ch.isdigit()).lstrip('0')
+    return per in DICE_GAME['periods'] and str(r.get('teacher', '')).lower().find('silva') >= 0
+
 def _waitlist_active(day=None, pool=None):
     """Students still waiting, oldest first. Entries for past days drop off on their own."""
     today = time.strftime('%Y-%m-%d')
@@ -1335,13 +1368,14 @@ def _demo_teacher_result():
     }
 
 DEMO_ARIELLA_ID = '123456'    # Mr. Silva's test student (Ariella Silva). A clean, real-looking student
-                              # (Period 1, Photography 1, Silva pool) that is NOT on Canvas, so the
-                              # missing-work gate never applies and the reserve flow runs end to end.
+                              # (Period 4, Photo 2A second-year since 2026-12-07, Silva pool) that is NOT on
+                              # Canvas, so the missing-work gate never applies and every store flow (reserve,
+                              # Blind Roll dice game) runs end to end.
 
 def _demo_ariella_result():
     return {
         'found': True, 'name': 'Silva, Ariella', 'first': 'Ariella', 'last': 'Silva',
-        'period': '1', 'course': 'Photography 1', 'teacher': 'Mr. Silva',
+        'period': '4', 'course': 'CTE Photo 2A', 'teacher': 'Mr. Silva',
         'student_cell': '(805) 631-0001', 'parent_guardian': 'Chris Silva',
         'parent_cell': '(805) 720-2123', 'demo': True,
     }
@@ -2285,6 +2319,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/camera/waitlist':
             self.handle_camera_waitlist()         # PUBLIC: a student joins / leaves / checks the camera wait list
             return
+        if path == '/api/camera/dice':
+            self.handle_camera_dice()             # PUBLIC: Blind Roll dice game (3 server-locked rolls)
+            return
         if path == '/api/camera/cancel':
             self.handle_camera_cancel()        # PUBLIC: a student cancels their own reservation before pickup
             return
@@ -2292,7 +2329,7 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_camera_modify()        # PUBLIC: a student edits their own reservation (dates/items) before pickup
             return
         # Camera management: full login OR the shared camera password (scoped to cameras only)
-        if path in ('/api/camera/return', '/api/camera/status', '/api/camera/update', '/api/camera/delete', '/api/camera/asset', '/api/camera/garcia_roster', '/api/camera/mankin_roster', '/api/camera/card_hold', '/api/camera/card_return', '/api/camera/student_override', '/api/camera/student_ban', '/api/camera/blackout', '/api/camera/cancel_resv', '/api/camera/seatmap', '/api/camera/photowalk', '/api/camera/attendance', '/api/camera/headshot_upload', '/api/camera/roster_sync', '/api/camera/noshow', '/api/camera/notified', '/api/camera/waitlist_remove', '/api/camera/waitlist_give', '/api/camera/reconcile'):
+        if path in ('/api/camera/return', '/api/camera/status', '/api/camera/update', '/api/camera/delete', '/api/camera/asset', '/api/camera/garcia_roster', '/api/camera/mankin_roster', '/api/camera/card_hold', '/api/camera/card_return', '/api/camera/student_override', '/api/camera/student_ban', '/api/camera/blackout', '/api/camera/cancel_resv', '/api/camera/seatmap', '/api/camera/photowalk', '/api/camera/attendance', '/api/camera/headshot_upload', '/api/camera/roster_sync', '/api/camera/noshow', '/api/camera/notified', '/api/camera/waitlist_remove', '/api/camera/waitlist_give', '/api/camera/reconcile', '/api/camera/dice_admin'):
             if not self.require_camera_auth():
                 return
             if path == '/api/camera/seatmap':  self.handle_camera_seatmap();  return
@@ -2305,6 +2342,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/camera/waitlist_remove': self.handle_camera_waitlist_remove(); return
             if path == '/api/camera/waitlist_give': self.handle_camera_waitlist_give(); return
             if path == '/api/camera/reconcile': self.handle_camera_reconcile(); return
+            if path == '/api/camera/dice_admin': self.handle_camera_dice_admin(); return
             if path == '/api/camera/return':   self.handle_camera_return()   # mark returned
             elif path == '/api/camera/status': self.handle_camera_status()   # reserved -> out -> returned
             elif path == '/api/camera/update': self.handle_camera_update()   # edit a checkout
@@ -3413,6 +3451,73 @@ class Handler(BaseHTTPRequestHandler):
     def handle_camera_seatmap(self):
         """AUTHED (camera key). Seat -> student per period for the Photo Walk Log. Server-side only."""
         self.json_response(200, {'periods': _photowalk_seatmap()})
+
+    def handle_camera_dice(self):
+        """PUBLIC (rate limited). {student_id, action: status|roll}. Blind Roll: 3 rolls per student, one per
+        category, in order. The server picks the concept with a secure random choice and saves it before
+        answering, so refreshing or a second device can never re-roll. Only Mr. Silva can reset."""
+        if not _rate_ok(self._client_ip()):
+            self.json_response(429, {'error': 'Too many tries, slow down.'}); return
+        data = self._read_json_body()
+        if data is None:
+            return
+        sid = ''.join(ch for ch in str(data.get('student_id', '')) if ch.isdigit())
+        r = resolve_student(sid) if sid else {'found': False}
+        if not _dice_eligible(r):
+            self.json_response(200, {'ok': True, 'eligible': False}); return
+        import secrets
+        with _dice_lock:
+            d = _dice_load()
+            rec = d.get(sid) if isinstance(d.get(sid), dict) else {'game': DICE_GAME['id'], 'rolls': []}
+            rolls = rec.get('rolls') or []
+            if str(data.get('action', 'status')) == 'roll':
+                if not DICE_GAME['open']:
+                    self.json_response(200, {'ok': False, 'eligible': True, 'closed': True, 'rolls': rolls}); return
+                if len(rolls) >= len(DICE_CATEGORIES):
+                    self.json_response(200, {'ok': True, 'eligible': True, 'locked': True, 'rolls': rolls}); return
+                cat, opts = DICE_CATEGORIES[len(rolls)]
+                rolls.append({'cat': cat, 'concept': secrets.choice(opts), 'at': time.strftime('%Y-%m-%d %H:%M')})
+                rec.update({'game': DICE_GAME['id'], 'rolls': rolls})
+                d[sid] = rec
+                _dice_save(d)
+        self.json_response(200, {'ok': True, 'eligible': True, 'open': DICE_GAME['open'],
+                                 'locked': len(rolls) >= len(DICE_CATEGORIES), 'rolls': rolls})
+
+    def handle_camera_dice_admin(self):
+        """Camera auth. {action: list|reset, student_id}. list = every Period 4 student with their rolls (or
+        none yet); reset = clear one student so they can roll all 3 again."""
+        data = self._read_json_body()
+        if data is None:
+            return
+        action = str(data.get('action', 'list'))
+        if action == 'reset':
+            sid = ''.join(ch for ch in str(data.get('student_id', '')) if ch.isdigit())
+            with _dice_lock:
+                d = _dice_load()
+                existed = sid in d
+                d.pop(sid, None)
+                _dice_save(d)
+            self.json_response(200, {'ok': True, 'reset': existed}); return
+        d = _dice_load()
+        out = []
+        seen = set()
+        for st in _roster_students():
+            if not isinstance(st, dict):
+                continue
+            sid = str(st.get('Student ID') or st.get('student_id') or st.get('sid') or '').strip()
+            if not sid or sid in seen:
+                continue
+            r = resolve_student(sid)
+            if not _dice_eligible(r):
+                continue
+            seen.add(sid)
+            out.append({'sid': sid, 'first': r.get('first', ''), 'last': r.get('last', ''),
+                        'rolls': (d.get(sid) or {}).get('rolls', [])})
+        if DEMO_ARIELLA_ID not in seen:
+            out.append({'sid': DEMO_ARIELLA_ID, 'first': 'Ariella', 'last': 'Silva (test)',
+                        'rolls': (d.get(DEMO_ARIELLA_ID) or {}).get('rolls', [])})
+        out.sort(key=lambda x: (x['last'].lower(), x['first'].lower()))
+        self.json_response(200, {'ok': True, 'game': DICE_GAME['id'], 'open': DICE_GAME['open'], 'students': out})
 
     def handle_camera_waitlist(self):
         """PUBLIC (rate limited). {student_id, action: join|leave|status, date}. A student on a roster joins the

@@ -27,8 +27,8 @@
   "es": "Mi Lista de Capturas"
  },
  "list_note": {
-  "en": "Manual mode. These are starting settings. Check the meter in the eyepiece and change ISO if you need to.",
-  "es": "Modo manual. Son ajustes para empezar. Revisa el medidor en el visor y cambia el ISO si lo necesitas."
+  "en": "Manual mode. Exposure simulation is off, so trust the meter in the eyepiece. Start with these settings. Then go brighter or darker on purpose when the scene calls for it.",
+  "es": "Modo manual. La simulación de exposición está apagada, así que confía en el medidor del visor. Empieza con estos ajustes. Luego haz la foto más clara o más oscura a propósito cuando la escena lo pida."
  },
  "card_meta": {
   "en": "24 frames · Manual mode · No screen",

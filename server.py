@@ -568,7 +568,7 @@ def _vip_out_count(pool, items=None):
 NOSHOW_POINTS = 15
 WAITLIST_PATH = os.path.join(_data_dir(), 'camera_waitlist.json')
 NOSHOWS_PATH = os.path.join(_data_dir(), 'camera_noshows.json')
-_waitlist_lock = threading.Lock()
+_waitlist_lock = threading.RLock()
 
 def _load_json_list(path):
     try:
@@ -673,8 +673,57 @@ def _game_option(g, rnd, die):
     opts = rnd.get('options', [])
     return opts[(die - 1) * len(opts) // int(g.get('sides', 6))] if opts else {'id': ''}
 
+def _wl_next_school_day(iso):
+    """The next weekday after iso that is not a store-closed / blackout / staff-only day (None if none soon)."""
+    import datetime as _dt
+    try:
+        d = _dt.date.fromisoformat(str(iso)[:10])
+    except Exception:
+        return None
+    for _ in range(21):
+        d += _dt.timedelta(days=1)
+        s = d.isoformat()
+        if d.weekday() < 5 and not _is_blackout(s) and s not in _sched.get('staff', set()):
+            return s
+    return None
+
+def _waitlist_carry():
+    """Carry-over (Chris 2026-12-08): a student still waiting when their day ends is moved to the END of the
+    next school day's line, and keeps moving until they get a camera or leave the list. Dropped if they
+    already have a camera or a spot that day, or if no school day is left before the store closes."""
+    today = time.strftime('%Y-%m-%d')
+    with _waitlist_lock:
+        wl = _load_json_list(WAITLIST_PATH)
+        old = sorted([w for w in wl if w.get('status') == 'waiting' and str(w.get('date', '')) < today],
+                     key=lambda w: (w.get('date', ''), w.get('created', '')))
+        if not old:
+            return
+        cos = load_checkouts()
+        stamp = time.time()
+        for n, w in enumerate(old):
+            nd = str(w.get('date', ''))
+            while nd and nd < today:
+                nd = _wl_next_school_day(nd)
+            sid = str(w.get('student_id', ''))
+            has_cam = nd and any(str(c.get('student_id', '')).strip() == sid and c.get('kind') != 'equipment'
+                                 and status_of(c) != 'returned' and str(c.get('out', '')) <= nd <= str(c.get('due') or c.get('out', ''))
+                                 for c in cos)
+            dup = nd and any(x is not w and x.get('status') == 'waiting' and str(x.get('student_id')) == sid and x.get('date') == nd for x in wl)
+            if not nd or has_cam or dup:
+                w['status'] = 'expired'
+                continue
+            w['carried_from'] = w.get('carried_from') or w.get('date')
+            w['carries'] = int(w.get('carries', 0) or 0) + 1
+            w['date'] = nd
+            w['created'] = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(stamp)) + '.%03d' % n   # end of the line, same order
+        _save_json_list(WAITLIST_PATH, wl)
+
 def _waitlist_active(day=None, pool=None):
-    """Students still waiting, oldest first. Entries for past days drop off on their own."""
+    """Students still waiting, oldest first. Anyone left over from an earlier day is carried to the end of the next line first."""
+    try:
+        _waitlist_carry()
+    except Exception as e:
+        print('[waitlist] carry failed', e)
     today = time.strftime('%Y-%m-%d')
     out = []
     for w in _load_json_list(WAITLIST_PATH):
@@ -3718,6 +3767,10 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(400, {'error': 'That is not a student number on the roster.'}); return
         pool = _pool_for_student(r)
         today = time.strftime('%Y-%m-%d')
+        try:
+            _waitlist_carry()
+        except Exception as e:
+            print('[waitlist] carry failed', e)
         with _waitlist_lock:
             wl = _load_json_list(WAITLIST_PATH)
             mine = [w for w in wl if str(w.get('student_id')) == sid and w.get('status') == 'waiting'

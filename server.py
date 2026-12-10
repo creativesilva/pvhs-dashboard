@@ -4139,13 +4139,32 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(200, {'ok': True, 'locked': (op == 'lock'), 'at': at})
             return
 
+        if op == 'handoff':
+            # Aeries Handoff (2026-12-10): record which periods were handed off to Aeries for a date, so the
+            # console only stacks periods that still need logging, on every device. {op, date, periods:[..]}
+            date = str(body.get('date', '')).strip()
+            periods = [str(x).strip() for x in (body.get('periods') or []) if str(x).strip()]
+            if not _valid_date(date) or not periods:
+                self.json_response(400, {'error': 'Provide date (YYYY-MM-DD) and periods.'})
+                return
+            with _attendance_lock:
+                d = _load_attendance()
+                day = d.setdefault('__handoff__', {}).setdefault(date, {})
+                at = int(time.time() * 1000)
+                for per in periods[:12]:
+                    day[per] = at
+                _save_attendance(d)
+            self.json_response(200, {'ok': True, 'handoff': day})
+            return
+
         # op == 'get' (default)
         date = str(body.get('date', '')).strip() or time.strftime('%Y-%m-%d')
         d = _load_attendance()
         locks = d.get('__locks__', {})
         self.json_response(200, {'date': date, 'roster': _attendance_roster(),
                                  'marks': d.get(date, {}), 'locks': locks.get(date, {}),
-                                 'dates': sorted(k for k in d.keys() if k != '__locks__'),
+                                 'handoff': d.get('__handoff__', {}).get(date, {}),
+                                 'dates': sorted(k for k in d.keys() if not k.startswith('__')),
                                  'photos': _headshot_ids()})
 
     def handle_camera_headshot(self):

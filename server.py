@@ -329,7 +329,8 @@ def _save_overrides():
 EVENTS_PATH = os.path.join(_data_dir(), 'camera_events.json')
 _events_lock = threading.Lock()
 _CAMERA_EVENTS = []
-_EVENTS_CAP = 400       # keep at most this many across all pools
+_EVENTS_CAP = 8000      # hard ceiling across all pools (the real limit is the rolling window below)
+_EVENTS_DAYS = 20       # Recent Activity ledger keeps a rolling 20 days (Chris 2026-12-11)
 _EVENTS_RETURN = 50     # return at most this many for the requested pool
 
 def _load_events():
@@ -378,7 +379,7 @@ def _event_label(c):
     except Exception:
         return ''
 
-def _log_event(pool, action, item='', student='', detail=''):
+def _log_event(pool, action, item='', student='', detail='', tx=''):
     """Append one audit event. Never raises."""
     try:
         ev = {
@@ -389,8 +390,13 @@ def _log_event(pool, action, item='', student='', detail=''):
             'student': str(student or '').strip(),
             'detail': str(detail or '').strip(),
         }
+        if tx:
+            ev['tx'] = str(tx).strip()   # rental transaction id (the reservation's lead record), groups one rental's lines
         with _events_lock:
             _CAMERA_EVENTS.append(ev)
+            cut = ev['t'] - _EVENTS_DAYS * 86400
+            if _CAMERA_EVENTS and int(_CAMERA_EVENTS[0].get('t') or 0) < cut:
+                _CAMERA_EVENTS[:] = [e for e in _CAMERA_EVENTS if int(e.get('t') or 0) >= cut]
             if len(_CAMERA_EVENTS) > _EVENTS_CAP:
                 del _CAMERA_EVENTS[0:len(_CAMERA_EVENTS) - _EVENTS_CAP]
             _save_events()
@@ -400,7 +406,8 @@ def _log_event(pool, action, item='', student='', detail=''):
 def _log_checkout_event(c, action, detail=''):
     """Log an audit event derived from a checkout record. Never raises."""
     try:
-        _log_event(_event_pool(c), action, _event_label(c), (c.get('student_name') or ''), detail)
+        _log_event(_event_pool(c), action, _event_label(c), (c.get('student_name') or ''), detail,
+                   tx=(str(c.get('group') or '').strip() or str(c.get('id') or '').strip()))
     except Exception as e:
         print(f'[events] log_checkout failed: {e}')
 
@@ -3147,6 +3154,12 @@ class Handler(BaseHTTPRequestHandler):
             evs = list(_CAMERA_EVENTS)
         if pool:
             evs = [e for e in evs if (e.get('pool') or '') == pool]
+        if (parse_qs(urlparse(self.path).query).get('days', [''])[0] or '').strip():
+            # Recent Activity ledger: everything in the rolling window, newest first.
+            cut = int(time.time()) - _EVENTS_DAYS * 86400
+            evs = [e for e in reversed(evs) if int(e.get('t') or 0) >= cut]
+            self.json_response(200, {'events': evs, 'days': _EVENTS_DAYS})
+            return
         evs = list(reversed(evs[-_EVENTS_RETURN:]))   # last N, newest first
         self.json_response(200, {'events': evs})
 
@@ -4420,6 +4433,7 @@ class Handler(BaseHTTPRequestHandler):
                 rec = self._new_checkout_rec(data, 'equipment', item, '', out, due, grp)
                 if bag: rec['bag'] = bag
                 items.append(rec); save_checkouts(items)
+            _log_checkout_event(rec, 'reserve', 'request' if rec.get('approved') is False else '')
             self.json_response(200, {'ok': True, 'id': rec['id'], 'merged': merged,
                                      'message': 'Added to your reservation.' if merged else 'Reserved.'})
             return
@@ -4525,6 +4539,8 @@ class Handler(BaseHTTPRequestHandler):
             items.append(rec)
             items.extend(extra_recs)
             save_checkouts(items)
+        for r_ in [rec] + extra_recs:
+            _log_checkout_event(r_, 'reserve', 'request' if r_.get('approved') is False else '')
         self.json_response(200, {'ok': True, 'id': rec['id'], 'merged': merged,
                                  'message': 'Added to your reservation.' if merged else 'Reserved. See Mr. Silva to pick up your camera.'})
 

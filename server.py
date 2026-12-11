@@ -2507,6 +2507,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/camera/modify':
             self.handle_camera_modify()        # PUBLIC: a student edits their own reservation (dates/items) before pickup
             return
+        if path == '/api/camera/vip_apply':
+            self.handle_camera_vip_apply()     # PUBLIC: a student spends a VIP Pass to add a school day to their own reservation
+            return
         # Camera management: full login OR the shared camera password (scoped to cameras only)
         if path in ('/api/camera/return', '/api/camera/status', '/api/camera/update', '/api/camera/delete', '/api/camera/asset', '/api/camera/garcia_roster', '/api/camera/mankin_roster', '/api/camera/card_hold', '/api/camera/card_return', '/api/camera/student_override', '/api/camera/student_ban', '/api/camera/blackout', '/api/camera/cancel_resv', '/api/camera/seatmap', '/api/camera/photowalk', '/api/camera/attendance', '/api/camera/headshot_upload', '/api/camera/roster_sync', '/api/camera/noshow', '/api/camera/notified', '/api/camera/waitlist_remove', '/api/camera/waitlist_give', '/api/camera/reconcile', '/api/camera/dice_admin'):
             if not self.require_camera_auth():
@@ -4795,6 +4798,75 @@ class Handler(BaseHTTPRequestHandler):
         rewards = _vip_rewards(sid, _pool_for_student(_r) if _r.get('found') else '')
         self.json_response(200, {'active': active, 'history': history, 'held_cards': held_cards_for(sid),
                                  'rewards': rewards})
+
+    def handle_camera_vip_apply(self):
+        """PUBLIC (rate limited, soft gate by student number like cancel/modify). {student_id, id, due}.
+        Apply Rewards on an EXISTING reservation (Chris 2026-12-11): spends one VIP Pass to move the return
+        day of the student's own camera-kit reservation to `due` (the next school day after the current due,
+        computed by the store from the school calendar). The camera and every linked gear unit must be free
+        for the added days, and the rental may not run past the last regular school day of the semester."""
+        data = self._read_json_body()
+        if data is None:
+            return
+        sid = ''.join(ch for ch in str(data.get('student_id', '')) if ch.isdigit())
+        rid = str(data.get('id', '')).strip()
+        new_due = str(data.get('due', '')).strip()
+        if not _rate_ok(self._client_ip()):
+            self.json_response(429, {'error': 'Too many tries, slow down.'}); return
+        import re as _re
+        if not sid or not rid or not _re.match(r'^\d{4}-\d{2}-\d{2}$', new_due):
+            self.json_response(400, {'error': 'Missing reservation or date.'}); return
+        r = resolve_student(sid)
+        pool = _pool_for_student(r) if r.get('found') else ''
+        with _checkouts_lock:
+            items = load_checkouts()
+            grp = [c for c in items if (c.get('id') == rid or c.get('group') == rid) and status_of(c) != 'returned']
+            if not grp:
+                self.json_response(404, {'error': 'Reservation not found.'}); return
+            if any(str(c.get('student_id', '')).strip() != sid for c in grp):
+                self.json_response(403, {'error': 'Not your reservation.'}); return
+            cams = [c for c in grp if c.get('kind') != 'equipment']
+            if not cams:
+                self.json_response(400, {'error': 'VIP Passes work on camera kits only.'}); return
+            if any(c.get('vip') for c in grp):
+                self.json_response(409, {'error': 'This rental already uses a VIP Pass.'}); return
+            if any(c.get('approved') is False for c in grp):
+                self.json_response(409, {'error': 'Wait for Mr. Silva to approve this reservation first.'}); return
+            old_due = str(cams[0].get('due', '')) or str(cams[0].get('out', ''))
+            try:
+                import datetime as _dt
+                gap = (_dt.date.fromisoformat(new_due) - _dt.date.fromisoformat(old_due)).days
+            except Exception:
+                gap = 0
+            if gap < 1 or gap > 6:
+                self.json_response(400, {'error': 'That return day is not valid.'}); return
+            ends = [e for e in VIP_SEMESTER_ENDS if e >= old_due]
+            if ends and new_due > ends[0]:
+                self.json_response(409, {'error': 'Rentals cannot run into finals week.'}); return
+            if _is_blackout(new_due):
+                self.json_response(409, {'error': 'That return day is closed.'}); return
+            rw = _vip_rewards(sid, pool, items)
+            if not rw.get('eligible'):
+                self.json_response(403, {'error': 'VIP Passes are not available for your class yet.'}); return
+            if rw.get('vip', 0) < 1:
+                self.json_response(403, {'error': 'You do not have a VIP Pass to use right now.'}); return
+            if rw.get('pool_full'):
+                self.json_response(409, {'error': 'Two VIP rentals are already out. Try your VIP Pass again tomorrow.'}); return
+            ids = set(c.get('id') for c in grp)
+            for c in cams:
+                if self._camera_busy(c.get('camera', ''), old_due, new_due, ids):
+                    self.json_response(409, {'error': c.get('camera', 'That camera') + ' is booked for the extra day. Your VIP Pass was not used.'}); return
+            for c in grp:
+                if c.get('kind') == 'equipment' and self._equipment_unit_busy(c.get('item', ''), old_due, new_due, ids):
+                    self.json_response(409, {'error': self._reservation_label(c) + ' is booked for the extra day. Your VIP Pass was not used.'}); return
+            today = time.strftime('%Y-%m-%d')
+            for c in grp:
+                c['due'] = new_due
+                c['vip'] = True; c['vip_pool'] = pool; c['vip_date'] = today
+            save_checkouts(items)
+        for c in grp:
+            _log_checkout_event(c, 'edit', 'VIP Pass: return ' + new_due)
+        self.json_response(200, {'ok': True, 'due': new_due, 'rewards': _vip_rewards(sid, pool)})
 
     def handle_camera_cancel(self):
         """PUBLIC: a student cancels their OWN reservation (the whole group) BEFORE pickup.

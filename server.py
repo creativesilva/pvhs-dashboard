@@ -2010,9 +2010,36 @@ def _mcp_list_assignments(args):
     if st != 200 or not isinstance(data, list):
         return (_mcp_canvas_err('list assignments', st, data), True)
     out = [{'assignment_id': a.get('id'), 'name': a.get('name'), 'published': a.get('published'),
-            'points_possible': a.get('points_possible'), 'due_at': a.get('due_at')}
+            'points_possible': a.get('points_possible'), 'due_at': a.get('due_at'), 'lock_at': a.get('lock_at')}
            for a in data if isinstance(a, dict)]
     return (json.dumps(out, ensure_ascii=False, indent=2), False)
+
+def _mcp_grading_summary(args):
+    """Counts only (no student names, no scores): how many submissions wait to be graded on each
+    assignment, split by class section. Canvas's own needs_grading_count (Chris 2026-12-11)."""
+    cid = _mcp_course_id(args)
+    st, secs = _canvas_api('GET', f'/api/v1/courses/{cid}/sections?per_page=100')
+    names = {s.get('id'): s.get('name') for s in (secs if isinstance(secs, list) else []) if isinstance(s, dict)}
+    st, data = _canvas_api('GET', f'/api/v1/courses/{cid}/assignments?per_page=100&needs_grading_count_by_section=true')
+    if st != 200 or not isinstance(data, list):
+        return (_mcp_canvas_err('read grading counts', st, data), True)
+    rows = []
+    for a in data:
+        if not isinstance(a, dict) or not a.get('published'):
+            continue
+        ng = a.get('needs_grading_count')
+        by = a.get('needs_grading_count') if not isinstance(ng, list) else None
+        per = []
+        if isinstance(ng, list):
+            for x in ng:
+                if isinstance(x, dict) and int(x.get('needs_grading_count') or 0) > 0:
+                    per.append({'section': names.get(int(x.get('section_id') or 0), str(x.get('section_id'))), 'count': int(x.get('needs_grading_count') or 0)})
+            total = sum(p['count'] for p in per)
+        else:
+            total = int(by or 0)
+        rows.append({'assignment_id': a.get('id'), 'name': a.get('name'), 'points_possible': a.get('points_possible'),
+                     'due_at': a.get('due_at'), 'needs_grading': total, 'by_section': per})
+    return (json.dumps({'sections': list(names.values()), 'assignments': rows}, ensure_ascii=False, indent=2), False)
 
 def _mcp_get_assignment(args):
     cid = _mcp_course_id(args); aid = _mcp_numeric(args, 'assignment_id')
@@ -2085,6 +2112,7 @@ _MCP_DISPATCH = {
     'get_assignment':    _mcp_get_assignment,
     'create_assignment': _mcp_create_assignment,
     'update_assignment': _mcp_update_assignment,
+    'grading_summary':   _mcp_grading_summary,
 }
 
 def _mcp_run_tool(name, args):
@@ -2145,7 +2173,14 @@ _MCP_TOOLS = [
     },
     {
         'name': 'list_assignments',
-        'description': 'List a course\'s assignments (assignment_id, name, points, due date, published).',
+        'description': 'List a course\'s assignments (assignment_id, name, points, due date, available-until date, published).',
+        'inputSchema': {'type': 'object', 'properties': {
+            'course_id': {'type': 'string'},
+        }, 'required': ['course_id'], 'additionalProperties': False},
+    },
+    {
+        'name': 'grading_summary',
+        'description': 'Counts of submissions waiting to be graded for each published assignment in a course, split by class section. Counts only: no student names or scores.',
         'inputSchema': {'type': 'object', 'properties': {
             'course_id': {'type': 'string'},
         }, 'required': ['course_id'], 'additionalProperties': False},

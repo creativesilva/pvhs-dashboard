@@ -2020,7 +2020,7 @@ def _mcp_get_assignment(args):
     if st != 200 or not isinstance(data, dict):
         return (_mcp_canvas_err('get that assignment', st, data), True)
     out = {'assignment_id': data.get('id'), 'name': data.get('name'), 'published': data.get('published'),
-           'points_possible': data.get('points_possible'), 'due_at': data.get('due_at'),
+           'points_possible': data.get('points_possible'), 'due_at': data.get('due_at'), 'lock_at': data.get('lock_at'), 'unlock_at': data.get('unlock_at'),
            'submission_types': data.get('submission_types'), 'html_url': data.get('html_url'),
            'description': data.get('description')}
     return (json.dumps(out, ensure_ascii=False, indent=2), False)
@@ -2061,6 +2061,9 @@ def _mcp_update_assignment(args):
         a['published'] = bool(args['published'])
     if 'due_at' in args:
         a['due_at'] = str(args['due_at']) if args.get('due_at') else None
+    for k in ('lock_at', 'unlock_at'):   # "Available until" / "Available from" (Chris 2026-12-11)
+        if k in args:
+            a[k] = str(args[k]) if args.get(k) else None
     if isinstance(args.get('submission_types'), list) and args['submission_types']:
         a['submission_types'] = args['submission_types']
     if not a:
@@ -2170,7 +2173,7 @@ _MCP_TOOLS = [
     },
     {
         'name': 'update_assignment',
-        'description': 'Update an existing assignment. Provide any of name, description (full HTML), points_possible, due_at, published, submission_types.',
+        'description': 'Update an existing assignment. Provide any of name, description (full HTML), points_possible, due_at, lock_at (Available until), unlock_at (Available from), published, submission_types. Dates are ISO 8601; empty string clears.',
         'inputSchema': {'type': 'object', 'properties': {
             'course_id': {'type': 'string'},
             'assignment_id': {'type': 'string'},
@@ -2178,6 +2181,8 @@ _MCP_TOOLS = [
             'description': {'type': 'string'},
             'points_possible': {'type': 'number'},
             'due_at': {'type': 'string'},
+            'lock_at': {'type': 'string'},
+            'unlock_at': {'type': 'string'},
             'published': {'type': 'boolean'},
             'submission_types': {'type': 'array', 'items': {'type': 'string'}},
         }, 'required': ['course_id', 'assignment_id'], 'additionalProperties': False},

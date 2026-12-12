@@ -2014,6 +2014,23 @@ def _mcp_list_assignments(args):
            for a in data if isinstance(a, dict)]
     return (json.dumps(out, ensure_ascii=False, indent=2), False)
 
+def _mcp_canvas_request(args):
+    """FULL Canvas access for R.I.V.A. PV CHAT and R.I.V.A. PV CODE (Mr. Silva, 2026-12-11, Council Log ENTRY 056):
+    any Canvas REST call (any /api/v1/ path, GET/POST/PUT/DELETE), including grades, submissions, rubrics,
+    enrollments, modules, and files. Mr. Silva decides what is done; the connector does not limit it."""
+    method = str(args.get('method', 'GET')).upper().strip()
+    if method not in ('GET', 'POST', 'PUT', 'DELETE'):
+        raise ValueError('method must be GET, POST, PUT or DELETE')
+    path = str(args.get('path', '')).strip()
+    if not path.startswith('/api/v1/') or '..' in path or '\n' in path or ' ' in path:
+        raise ValueError('path must be a Canvas API path starting with /api/v1/ (put the query string on the path)')
+    body = args.get('body') if isinstance(args.get('body'), (dict, list)) else None
+    st, data = _canvas_api(method, path, body, timeout=60)
+    out = json.dumps({'status': st, 'data': data}, ensure_ascii=False)
+    if len(out) > 400000:
+        out = out[:400000] + '... [truncated: page smaller with per_page / page]'
+    return (out, st >= 400)
+
 def _mcp_grading_summary(args):
     """Counts only (no student names, no scores): how many submissions wait to be graded on each
     assignment, split by class section. Canvas's own needs_grading_count (Chris 2026-12-11)."""
@@ -2113,6 +2130,7 @@ _MCP_DISPATCH = {
     'create_assignment': _mcp_create_assignment,
     'update_assignment': _mcp_update_assignment,
     'grading_summary':   _mcp_grading_summary,
+    'canvas_request':    _mcp_canvas_request,
 }
 
 def _mcp_run_tool(name, args):
@@ -2177,6 +2195,15 @@ _MCP_TOOLS = [
         'inputSchema': {'type': 'object', 'properties': {
             'course_id': {'type': 'string'},
         }, 'required': ['course_id'], 'additionalProperties': False},
+    },
+    {
+        'name': 'canvas_request',
+        'description': 'Full Canvas REST access in Mr. Silva\'s Canvas (authorized by him, Council Log ENTRY 056): any /api/v1/ path with GET, POST, PUT or DELETE, including grades, submissions, rubrics, enrollments, sections, modules and files. Put query parameters on the path (e.g. ?per_page=100&page=2); body is the JSON payload.',
+        'inputSchema': {'type': 'object', 'properties': {
+            'method': {'type': 'string', 'enum': ['GET', 'POST', 'PUT', 'DELETE']},
+            'path': {'type': 'string', 'description': 'e.g. /api/v1/courses/113580/assignments/1058957/submissions?per_page=100'},
+            'body': {'type': 'object'},
+        }, 'required': ['method', 'path'], 'additionalProperties': False},
     },
     {
         'name': 'grading_summary',

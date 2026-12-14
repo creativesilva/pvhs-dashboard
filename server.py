@@ -40,6 +40,9 @@ sys.stdout.reconfigure(line_buffering=True)
 PORT         = int(os.environ.get('PORT', 8080))
 CANVAS_HOST  = 'smjuhsd.instructure.com'
 CANVAS_TOKEN = os.environ.get('CANVAS_TOKEN', '').strip()
+# Mrs. Garcia Solorio's Canvas key (Mr. Silva, 2026-12-14): lets the connector work in her courses
+# when a tool call passes teacher='garcia'. Default is always Mr. Silva's key.
+CANVAS_TOKEN_GARCIA = os.environ.get('CANVAS_TOKEN_GARCIA', '').strip()
 API_KEY      = os.environ.get('API_KEY', '')
 # Secret for the Claude Chat Canvas connector (the "R.I.V.A. PV CHAT" quarterback).
 # Sent by claude.ai as a custom request header on the /mcp endpoint. The connector is
@@ -1881,16 +1884,25 @@ _MCP_INSTRUCTIONS = (
     "EN/ES, no em dashes)."
 )
 
+import contextvars as _ctxv
+_mcp_teacher = _ctxv.ContextVar('mcp_teacher', default='silva')
+
+def _mcp_token():
+    """Which Canvas key this connector call uses: Mr. Silva's by default, Mrs. Garcia's when teacher='garcia'."""
+    return CANVAS_TOKEN_GARCIA if _mcp_teacher.get() == 'garcia' else CANVAS_TOKEN
+
 def _canvas_api(method, path, payload=None, timeout=15):
     """Isolated Canvas caller for the MCP connector. Returns (status, data).
     Mirrors the dashboard's Canvas helpers but kept separate so nothing here can affect
     the existing proxy, eligibility, or grade routes."""
-    if not CANVAS_TOKEN:
-        return (503, {'error': 'Canvas token not configured on the server'})
+    tok = _mcp_token()
+    if not tok:
+        who = "Mrs. Garcia's" if _mcp_teacher.get() == 'garcia' else 'Canvas'
+        return (503, {'error': f'{who} token not configured on the server'})
     ctx = ssl.create_default_context()
     conn = http.client.HTTPSConnection(CANVAS_HOST, timeout=timeout, context=ctx)
     headers = {
-        'Authorization': f'Bearer {CANVAS_TOKEN}',
+        'Authorization': f'Bearer {tok}',
         'User-Agent': 'PVHS-Dashboard-MCP/1.0',
         'Accept': 'application/json',
     }
@@ -2139,6 +2151,11 @@ def _mcp_run_tool(name, args):
         return (f'Unknown tool: {name}', True)
     if not isinstance(args, dict):
         args = {}
+    args = dict(args)
+    teacher = str(args.pop('teacher', 'silva') or 'silva').lower().strip()
+    if teacher not in ('silva', 'garcia'):
+        return ("Input error: teacher must be 'silva' or 'garcia'", True)
+    _tok = _mcp_teacher.set(teacher)
     try:
         return fn(args)
     except ValueError as e:
@@ -2146,6 +2163,8 @@ def _mcp_run_tool(name, args):
     except Exception as e:
         print(f'[mcp] tool {name} error: {e}')
         return (f'Error running {name}: {e}', True)
+    finally:
+        _mcp_teacher.reset(_tok)
 
 _MCP_TOOLS = [
     {
@@ -2250,6 +2269,13 @@ _MCP_TOOLS = [
         }, 'required': ['course_id', 'assignment_id'], 'additionalProperties': False},
     },
 ]
+
+# Every tool takes an optional teacher: 'silva' (default, Mr. Silva's Canvas) or 'garcia' (Mrs. Garcia Solorio's Canvas).
+for _t in _MCP_TOOLS:
+    _t['inputSchema'].setdefault('properties', {})['teacher'] = {
+        'type': 'string', 'enum': ['silva', 'garcia'],
+        'description': "Whose Canvas to use. Default 'silva'. Use 'garcia' only for Mrs. Garcia Solorio's courses.",
+    }
 
 def _mcp_ok(mid, result):
     return {'jsonrpc': '2.0', 'id': mid, 'result': result}

@@ -823,6 +823,45 @@ def _vip_board(items):
     board.sort(key=lambda b: (-b['vip'], -b['points'], b['name']))
     return board
 
+# ---- Finals snack sign-up (Chris 2026-12-15). PUBLIC, rate limited. A student types ONLY their student id; the
+# server finds their name and class period on Mr. Silva's roster, so nobody can sign up as someone else or pick
+# the wrong period. The list per period shows first name + last initial and the snack, nothing else. Reused each
+# finals (change SNACK_EVENT for the next semester; old lists stay on file).
+SNACK_EVENT = 'fall-2026'
+SNACK_PATH = os.path.join(_data_dir(), 'snack_signups.json')
+_snack_lock = threading.Lock()
+
+def _snack_load():
+    try:
+        with open(SNACK_PATH) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def _snack_who(sid):
+    """Mr. Silva's roster record for an id -> (label 'First L.', period '1'..'7', course) or None."""
+    import re
+    sid = str(sid).strip()
+    if not sid:
+        return None
+    for s in _roster_students():
+        if isinstance(s, dict) and str(s.get('student_id', '')).strip() == sid:
+            first = (s.get('preferred_name') or s.get('call_name') or s.get('first_name') or '').strip()
+            nick = re.search(r'\(([^)]+)\)', first)
+            first = (nick.group(1) if nick else re.sub(r'\([^)]*\)', '', first)).strip().split(' ')[0] if first else ''
+            last = re.sub(r'\([^)]*\)', '', str(s.get('last_name') or '')).strip()
+            label = (first + (' ' + last[0].upper() + '.' if last else '')).strip()
+            per = str(s.get('period', '')).strip().lstrip('0')
+            return label, per, str(s.get('course') or s.get('course_code') or '')
+    return None
+
+def _snack_list(d, per):
+    rows = [{'name': v.get('name', ''), 'item': v.get('item', ''), 'at': v.get('at', '')}
+            for v in (d.get(SNACK_EVENT, {}).get(per, {}) or {}).values()]
+    rows.sort(key=lambda r: r['at'])
+    return rows
+
 # ---- Student-facing leaderboard (Chris 2026-12-07): one board per teacher + period. Students see ONLY their
 # own class: the top 3 by points (first name + last initial) and their OWN rank and points. Nobody else's rank,
 # id, or full name ever leaves the server. Rewards are on for the Silva and Garcia pools only.
@@ -2591,6 +2630,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/api/camera/leaderboard':
             self.handle_camera_leaderboard(); return   # PUBLIC: this student's class board (top 3 + own spot)
+        if path == '/api/snacks':
+            self.handle_snacks(); return   # PUBLIC: finals snack sign-up (id -> roster name + period)
         if path == '/api/camera/dice':
             self.handle_camera_dice()             # PUBLIC: Blind Roll dice game (3 server-locked rolls)
             return
@@ -3763,6 +3804,45 @@ class Handler(BaseHTTPRequestHandler):
                for x in rows if x['points'] > 0][:3]
         self.json_response(200, {'ok': True, 'eligible': True, 'period': per, 'top': top, 'size': len(rows),
                                  'me': {'rank': me['rank'] if me['points'] > 0 else None, 'points': me['points'], 'gap': gap}})
+
+    def handle_snacks(self):
+        """PUBLIC (rate limited). {action: list|me|save, period?, student_id?, item?}. Finals snack sign-up."""
+        data = self._read_json_body()
+        if data is None:
+            return
+        action = str(data.get('action', 'list'))
+        sid = ''.join(ch for ch in str(data.get('student_id', '')) if ch.isdigit())[:12]
+        if not _dice_rate_ok(self._client_ip(), sid or 'list', per_student=(600 if action == 'list' else 40)):
+            self.json_response(429, {'error': 'Too many tries, slow down.'}); return
+        if action == 'list':
+            per = str(data.get('period', '')).strip().lstrip('0')
+            with _snack_lock:
+                rows = _snack_list(_snack_load(), per)
+            self.json_response(200, {'ok': True, 'event': SNACK_EVENT, 'period': per, 'rows': rows}); return
+        who = _snack_who(sid) if sid else None
+        if not who:
+            self.json_response(200, {'ok': False, 'error': 'That student ID is not on Mr. Silva\'s roster.'}); return
+        label, per, course = who
+        with _snack_lock:
+            d = _snack_load()
+            ev = d.setdefault(SNACK_EVENT, {})
+            mine = (ev.get(per, {}) or {}).get(sid) or {}
+            if action == 'save':
+                item = ' '.join(str(data.get('item', '')).split())[:60]
+                if item:
+                    ev.setdefault(per, {})[sid] = {'name': label, 'item': item,
+                                                   'at': mine.get('at') or time.strftime('%Y-%m-%d %H:%M:%S'),
+                                                   'edited': time.strftime('%Y-%m-%d %H:%M:%S')}
+                else:
+                    (ev.get(per) or {}).pop(sid, None)
+                tmp = SNACK_PATH + '.tmp'
+                with open(tmp, 'w') as f:
+                    json.dump(d, f)
+                os.replace(tmp, SNACK_PATH)
+                mine = (ev.get(per, {}) or {}).get(sid) or {}
+            rows = _snack_list(d, per)
+        self.json_response(200, {'ok': True, 'name': label, 'period': per, 'course': course,
+                                 'item': mine.get('item', ''), 'rows': rows})
 
     def handle_camera_dice(self):
         """PUBLIC (rate limited). {student_id, action: status|roll|reroll, round}. Photo walk game: one throw per round, in

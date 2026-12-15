@@ -857,8 +857,10 @@ def _snack_who(sid):
     return None
 
 def _snack_list(d, per):
-    rows = [{'name': v.get('name', ''), 'item': v.get('item', ''), 'at': v.get('at', '')}
-            for v in (d.get(SNACK_EVENT, {}).get(per, {}) or {}).values()]
+    ev = d.get(SNACK_EVENT, {})
+    # Mr. Silva's own entry (id 'silva', stored under 'T') shows on every period's list.
+    src = list((ev.get(per, {}) or {}).values()) + ([] if per == 'T' else list((ev.get('T', {}) or {}).values()))
+    rows = [{'name': v.get('name', ''), 'item': v.get('item', ''), 'at': v.get('at', '')} for v in src]
     rows.sort(key=lambda r: r['at'])
     return rows
 
@@ -3811,7 +3813,9 @@ class Handler(BaseHTTPRequestHandler):
         if data is None:
             return
         action = str(data.get('action', 'list'))
-        sid = ''.join(ch for ch in str(data.get('student_id', '')) if ch.isdigit())[:12]
+        raw = str(data.get('student_id', '')).strip().lower()
+        teacher = raw == 'silva'   # Chris 2026-12-15: Mr. Silva signs up with the id "silva"
+        sid = 'silva' if teacher else ''.join(ch for ch in raw if ch.isdigit())[:12]
         if not _dice_rate_ok(self._client_ip(), sid or 'list', per_student=(600 if action == 'list' else 40)):
             self.json_response(429, {'error': 'Too many tries, slow down.'}); return
         if action == 'list':
@@ -3819,7 +3823,7 @@ class Handler(BaseHTTPRequestHandler):
             with _snack_lock:
                 rows = _snack_list(_snack_load(), per)
             self.json_response(200, {'ok': True, 'event': SNACK_EVENT, 'period': per, 'rows': rows}); return
-        who = _snack_who(sid) if sid else None
+        who = ('Mr. Silva', 'T', 'Teacher') if teacher else (_snack_who(sid) if sid else None)
         if not who:
             self.json_response(200, {'ok': False, 'error': 'That student ID is not on Mr. Silva\'s roster.'}); return
         label, per, course = who

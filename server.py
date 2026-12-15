@@ -2078,6 +2078,26 @@ def _mcp_canvas_request(args):
     if not path.startswith('/api/v1/') or '..' in path or '\n' in path or ' ' in path:
         raise ValueError('path must be a Canvas API path starting with /api/v1/ (put the query string on the path)')
     body = args.get('body') if isinstance(args.get('body'), (dict, list)) else None
+    # Large HTML (a whole Canvas page) can be pulled from Mr. Silva's own site repo instead of
+    # being pasted into the call: html_from_url + html_key (e.g. "wiki_page.body").
+    src = str(args.get('html_from_url', '') or '').strip()
+    if src:
+        ok_prefixes = ('https://raw.githubusercontent.com/creativesilva/creativesilva-site/',
+                       'https://www.creativesilva.com/')
+        if not src.startswith(ok_prefixes) or '..' in src:
+            raise ValueError('html_from_url must be a creativesilva-site raw GitHub URL or a www.creativesilva.com URL')
+        key = str(args.get('html_key', 'wiki_page.body') or 'wiki_page.body').strip()
+        parts = [p for p in key.split('.') if p]
+        if len(parts) != 2:
+            raise ValueError('html_key must look like "wiki_page.body" or "assignment.description"')
+        import urllib.request as _ur
+        req = _ur.Request(src + ('&' if '?' in src else '?') + 'cb=' + str(int(time.time())),
+                          headers={'User-Agent': 'PVHS-Dashboard-MCP/1.0', 'Cache-Control': 'no-cache'})
+        with _ur.urlopen(req, timeout=30) as r:
+            html = r.read().decode('utf-8')
+        body = dict(body or {})
+        body.setdefault(parts[0], {})
+        body[parts[0]][parts[1]] = html
     st, data = _canvas_api(method, path, body, timeout=60)
     out = json.dumps({'status': st, 'data': data}, ensure_ascii=False)
     if len(out) > 400000:
@@ -2263,6 +2283,8 @@ _MCP_TOOLS = [
             'method': {'type': 'string', 'enum': ['GET', 'POST', 'PUT', 'DELETE']},
             'path': {'type': 'string', 'description': 'e.g. /api/v1/courses/113580/assignments/1058957/submissions?per_page=100'},
             'body': {'type': 'object'},
+            'html_from_url': {'type': 'string', 'description': 'Optional: pull a large HTML body from creativesilva-site (raw GitHub or www.creativesilva.com) instead of pasting it'},
+            'html_key': {'type': 'string', 'description': 'Where the pulled HTML goes, e.g. "wiki_page.body" (default) or "assignment.description"'},
         }, 'required': ['method', 'path'], 'additionalProperties': False},
     },
     {
